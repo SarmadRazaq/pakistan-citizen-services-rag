@@ -62,16 +62,17 @@ Prompts as typed by the student (spelling kept), with what the assistant did:
 
 ## Chat history
 
-The full assistant transcripts are the chat history the brief asks for. To add them:
+The project was built over three Claude Code sessions. Each is exported to Markdown in [docs/ai-usage/](docs/ai-usage/).
 
-1. Export each Claude Code session as text or Markdown (in Claude Code, `/export` in a session, or the session's export option in the desktop app).
-2. Read each export and remove anything private before committing: tokens, `.env` values, personal email addresses.
-3. Save them as `docs/ai-usage/session-<date>.md` and list them below.
+**What each export contains:**
+- every message the student typed, and the assistant's text replies;
+- not the tool calls and their output, the assistant's internal reasoning, system reminders, skill instructions, or messages between subagents;
+- not long pasted documents (such as the assignment brief, which is not redistributed), which are replaced by a one-line note.
 
-Three Claude Code sessions exist for this project, last active on 26, 27 and 29 Nov 2026. Fill in what each covered when you export it.
+Emails, tokens, keys, passwords and local paths are redacted. The exports were made from the session transcripts on 29 Nov 2026, so session 3 stops at that point.
 
-| Session (last active) | Covers | File |
-|---|---|---|
-| 26 Nov 2026 | _to fill in_ | _to add_ |
-| 27 Nov 2026 | _to fill in_ | _to add_ |
-| 29 Nov 2026 | Eval runs and merge, guest access, redesign, edge-case testing and fixes, this file | _to add_ |
+| Session | Dates | Covers | File |
+|---|---|---|---|
+| 1 | 22 Nov 2026 | Reading the brief, choosing the corpus (Pakistani citizen services rather than university websites), checking the official sources and their terms, decisions D1–D5, the scaffold, creating the GitHub repository | [session-1-2026-11-22.md](docs/ai-usage/session-1-2026-11-22.md) |
+| 2 | 24–25 Nov 2026 | Glossary and ADRs, rewriting the git history without AI attribution, SweetClaude setup (Opus plans, Sonnet implements), ISSUE-001 to ISSUE-003 and merging the work branches into `feature/mvp-integration`, a hardening pass, DESIGN.md and the notebooks, the switch from NVIDIA to OpenAI | [session-2-2026-11-24-to-25.md](docs/ai-usage/session-2-2026-11-24-to-25.md) |
+| 3 | 22–29 Nov 2026 (continued from session 1) | Building the project, the rubric gap analysis, DESIGN.md, the golden set and evaluation runs, the merge to `main`, guest access and the UI redesign, edge-case testing and the 22 fixes, the RAGAS rerun, AI usage docs, referral verification and deployment notes | [session-3-2026-11-22-to-29.md](docs/ai-usage/session-3-2026-11-22-to-29.md) |
