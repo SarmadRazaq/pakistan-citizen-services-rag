@@ -7,3 +7,9 @@ description = "Fake secret-shaped strings that test the log redaction (tests/uni
 paths = [
   '''tests/unit/test_config_and_logging\.py''',
 ]
+# Exact false positives of the generic-api-key rule: a deliberately fake test key, and two metric names
+# in the Evaluation page's column table (frontend/src/lib/evals.ts).
+regexes = [
+  '''^sk-test-key-0123456789abcdefghij$''',
+  '''^latency_p(50|95)_ms$''',
+]
