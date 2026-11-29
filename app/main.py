@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,18 +13,26 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api import ask as ask_api
+from app.api import audio as audio_api
 from app.api import auth as auth_api
+from app.api import conversations as conversations_api
 from app.api import documents as documents_api
+from app.api import evals as evals_api
 from app.api import health as health_api
+from app.api import memories as memories_api
 from app.api import metrics as metrics_api
+from app.chat.audio import AudioService
+from app.chat.conversations import ConversationService
+from app.chat.memory import MemoryService
 from app.config import Settings, get_settings
 from app.core.auth_service import AuthService
 from app.core.errors import install_error_handlers
-from app.core.health import HealthService, default_probes
+from app.core.health import HealthService, ModelWarmup, default_probes
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
 from app.core.ratelimit import install_rate_limits
 from app.db.session import Database
+from app.observability.evals import EvalResultsService
 from app.observability.metrics import MetricsService
 
 log = structlog.get_logger(__name__)
@@ -51,7 +60,18 @@ async def _wire_runtime(app: FastAPI, settings: Settings, db: Database) -> list[
     closables.extend([hosted, local])
     app.state.llm, app.state.llm_local = hosted, local
 
-    app.state.ask = build_ask_service(settings, db, retrieval.retriever, llm_hosted=hosted, llm_local=local)
+    memories: MemoryService = app.state.memories
+    memories.llm = hosted  # the helper model extracts memories in the background
+    app.state.ask = build_ask_service(
+        settings,
+        db,
+        retrieval.retriever,
+        llm_hosted=hosted,
+        llm_local=local,
+        conversations=app.state.conversations,
+        memories=memories,
+    )
+    closables.append(app.state.ask)  # cancels running memory extractions at shutdown
 
     from app.ingestion.service import IngestionService
 
@@ -73,6 +93,26 @@ async def _close(objs: list[object]) -> None:
                 break
 
 
+def _start_reranker_warmup(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """Load the local reranker in the background so the first question does not pay ~70 s for it.
+
+    The server starts serving at once; `/health/ready` lists a non-required `reranker` component that
+    reads "warming" until the model is loaded. Does nothing unless the runtime was wired with the local
+    reranker (tests never get here with a real model).
+    """
+    bundle = getattr(app.state, "retrieval", None)
+    if bundle is None or settings.reranker_provider != "local" or not settings.reranker_warmup:
+        return None
+    warm_fn = getattr(getattr(bundle, "reranker", None), "warmup", None)
+    if warm_fn is None:
+        return None
+    warm = ModelWarmup("reranker", warm_fn)
+    health = getattr(app.state, "health", None)
+    if health is not None:
+        health.register(warm.probe())
+    return asyncio.create_task(warm.run(), name="reranker-warmup")
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -91,6 +131,8 @@ def create_app(
 
     db = Database(settings.database_url) if wire else None
 
+    audio = AudioService(settings)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         closables: list[object] = []
@@ -102,10 +144,14 @@ def create_app(
             if db is not None:
                 await db.create_all()
                 closables = await _wire_runtime(app, settings, db)
+            warmup = _start_reranker_warmup(app, settings)
             try:
                 yield
             finally:
+                if warmup is not None:
+                    warmup.cancel()
                 await _close(closables)
+                await audio.aclose()
                 if db is not None:
                     await db.dispose()
 
@@ -116,11 +162,15 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.state.audio = audio
+    app.state.evals = EvalResultsService(settings.eval_results_dir)  # read-only, no I/O until asked
     if health_service is not None:
         app.state.health = health_service
     if db is not None:
         app.state.db = db
         app.state.metrics = MetricsService(db)
+        app.state.conversations = ConversationService(db)
+        app.state.memories = MemoryService(db)
         app.state.auth = AuthService(settings, db)  # refuses the default JWT secret in prod
 
     install_error_handlers(app)
@@ -138,7 +188,16 @@ def create_app(
         install_rate_limits(app, settings)
 
     app.include_router(health_api.router)
-    for router_module in (auth_api, documents_api, ask_api, metrics_api):
+    for router_module in (
+        auth_api,
+        documents_api,
+        ask_api,
+        conversations_api,
+        memories_api,
+        audio_api,
+        metrics_api,
+        evals_api,
+    ):
         app.include_router(router_module.router, prefix=settings.api_prefix)
     return app
 

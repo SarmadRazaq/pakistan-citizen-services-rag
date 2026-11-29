@@ -167,6 +167,9 @@ async def _service_item(cfg: EvalConfig, item: GoldenItem, service: ServiceClien
         "top_k": req.top_k,
         "scope": req.scope,
         "answer_language": _ask_language(cfg, item),
+        # Each golden item is judged on its own: never read or write the eval account's memories,
+        # or facts saved from one question would leak into the answers to the next.
+        "use_memory": False,
     }
     search: ApiResult = await service.call("search", search_body, eval_header=header)
     ask: ApiResult = await service.call("ask", ask_body, eval_header=header)

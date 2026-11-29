@@ -31,7 +31,7 @@ import math
 import random
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -117,8 +117,38 @@ def _parse_completion(response: httpx.Response) -> tuple[str, int, int] | None:
         return content, 0, 0
 
 
+def _parse_stream_line(line: str) -> tuple[str, tuple[int, int] | None]:
+    """One SSE line of a streamed chat completion -> (text delta, usage when this chunk carries it)."""
+    line = line.strip()
+    if not line.startswith("data:"):
+        return "", None
+    payload = line[5:].strip()
+    if not payload or payload == "[DONE]":
+        return "", None
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return "", None
+    if not isinstance(data, dict):
+        return "", None
+    usage: tuple[int, int] | None = None
+    raw_usage = data.get("usage")
+    if isinstance(raw_usage, dict):
+        try:
+            usage = (int(raw_usage.get("prompt_tokens") or 0), int(raw_usage.get("completion_tokens") or 0))
+        except (TypeError, ValueError):
+            usage = None
+    delta = ""
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        content = (choices[0].get("delta") or {}).get("content")
+        if isinstance(content, str):
+            delta = content
+    return delta, usage
+
+
 class LLMRouter:
-    """Implements `LLMClient`.
+    """Implements `LLMClient` (and `StreamingLLMClient`).
 
     Chains per purpose: `generate` = GENERATION_MODELS; `helper` = HELPER_MODEL + GENERATION_MODELS;
     `judge` = JUDGE_MODEL. `generate` and `helper` then fall back to Ollama (`degraded=True`) only when
@@ -294,6 +324,129 @@ class LLMRouter:
             headers={"Retry-After": str(retry_after)},
         )
 
+    async def stream(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        purpose: Purpose,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> AsyncIterator[str | LLMResult]:
+        """Like `complete`, but yields the text deltas as they arrive and ends with one `LLMResult`.
+
+        Same chain, breakers, token bucket and JSON-mode fallback as `complete`. A model that fails
+        before its first delta falls through to the next one; once a delta was yielded the caller has
+        already shown text from that model, so a later failure raises `AppError(LLM_UNAVAILABLE)`.
+        A cache hit (eval only) is yielded as one delta.
+        """
+        chain = self.chain(purpose, model)
+        cache_path = self._cache_path(chain, messages, max_tokens, temperature)
+        if cache_path is not None:
+            cached = self._cache_read(cache_path)
+            if cached is not None:
+                log.info("llm.cache_hit", model=cached.model, endpoint=cached.endpoint, purpose=purpose)
+                yield cached.text
+                yield cached
+                return
+
+        timeout = self._settings.llm_helper_timeout_s if purpose == "helper" else self._settings.llm_timeout_s
+        deadline = self._clock() + CHAIN_BUDGET_FACTOR * timeout
+        started = time.perf_counter()
+        attempts = 0
+        retry_hint: float | None = None
+        bad_key = False
+
+        for target in chain:
+            hosted = target.endpoint == "hosted"
+            if hosted and bad_key:
+                continue
+            remaining = deadline - self._clock()
+            if hosted and remaining <= 0:
+                log.warning("llm.skip", reason="chain_budget", model=target.model, endpoint=target.endpoint)
+                continue
+            breaker = self._breaker(target)
+            if not breaker.allow():
+                log.info("llm.skip", reason="circuit_open", model=target.model, endpoint=target.endpoint)
+                wait = breaker.seconds_until_retry()
+                retry_hint = wait if retry_hint is None else min(retry_hint, wait)
+                continue
+            yielded = False
+            done: _Completion | None = None
+            try:
+                async for item in self._stream_model(
+                    target,
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    attempt_timeout_s=min(timeout, remaining) if hosted else timeout,
+                    deadline=deadline if hosted else None,
+                ):
+                    if isinstance(item, str):
+                        yielded = True
+                        yield item
+                    else:
+                        done = item
+            except _ModelFailedError as failure:
+                attempts += failure.attempts
+                breaker.record_failure()
+                bad_key = bad_key or failure.bad_key
+                if failure.retry_after is not None:
+                    retry_hint = max(retry_hint or 0.0, failure.retry_after)
+                log.warning(
+                    "llm.model_failed",
+                    model=target.model,
+                    endpoint=target.endpoint,
+                    reason=failure.reason,
+                    attempts=failure.attempts,
+                    breaker=breaker.state,
+                    streamed=yielded,
+                )
+                if yielded:
+                    raise AppError(
+                        ErrorCode.LLM_UNAVAILABLE,
+                        "The answer model stopped while writing. Try again shortly.",
+                        extra={"attempts": attempts},
+                    ) from failure
+                continue
+            if done is None:  # the stream ended without a completion marker: treat as a failed model
+                breaker.record_failure()
+                continue
+            attempts += done.attempts
+            breaker.record_success()
+            result = LLMResult(
+                text=done.text,
+                endpoint=target.endpoint,
+                model=target.model,
+                attempts=attempts,
+                input_tokens=done.input_tokens,
+                output_tokens=done.output_tokens,
+                latency_ms=round((time.perf_counter() - started) * 1000),
+                degraded=target.endpoint == "ollama",
+            )
+            log.info(
+                "llm.stream_complete",
+                model=result.model,
+                endpoint=result.endpoint,
+                purpose=purpose,
+                attempts=result.attempts,
+                latency_ms=result.latency_ms,
+                degraded=result.degraded,
+            )
+            if cache_path is not None and not result.degraded:
+                self._cache_write(cache_path, result)
+            yield result
+            return
+
+        retry_after = max(1, math.ceil(retry_hint if retry_hint else DEFAULT_RETRY_AFTER_S))
+        log.error("llm.unavailable", purpose=purpose, attempts=attempts, models=len(chain))
+        raise AppError(
+            ErrorCode.LLM_UNAVAILABLE,
+            "The answer model is unavailable right now. Try again shortly.",
+            extra={"attempts": attempts},
+            headers={"Retry-After": str(retry_after)},
+        )
+
     async def available_models(self) -> list[str]:
         """Model ids visible to the key (GET /models). The local-only router lists Ollama's models."""
         if self._local_only:
@@ -343,6 +496,29 @@ class LLMRouter:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    def _request_body(
+        self,
+        target: _Target,
+        payload_messages: list[dict[str, str]],
+        *,
+        max_tokens: int,
+        temperature: float,
+        json_mode: bool,
+        stream: bool,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": target.model, "messages": payload_messages, "stream": stream}
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        if target.endpoint == "hosted" and self._settings.llm_token_param == "max_completion_tokens":  # noqa: S105
+            # OpenAI reasoning models (gpt-5*, o*): no `max_tokens`, no non-default `temperature`.
+            body["max_completion_tokens"] = max_tokens
+        else:
+            body["max_tokens"] = max_tokens
+            body["temperature"] = temperature
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        return body
+
     async def _call_model(
         self,
         target: _Target,
@@ -363,19 +539,14 @@ class LLMRouter:
         payload_messages = [{"role": m.role, "content": m.content} for m in messages]
 
         while True:
-            body: dict[str, Any] = {
-                "model": target.model,
-                "messages": payload_messages,
-                "stream": False,
-            }
-            if hosted and self._settings.llm_token_param == "max_completion_tokens":  # noqa: S105
-                # OpenAI reasoning models (gpt-5*, o*): no `max_tokens`, no non-default `temperature`.
-                body["max_completion_tokens"] = max_tokens
-            else:
-                body["max_tokens"] = max_tokens
-                body["temperature"] = temperature
-            if json_mode:
-                body["response_format"] = {"type": "json_object"}
+            body = self._request_body(
+                target,
+                payload_messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_mode=json_mode,
+                stream=False,
+            )
             if hosted:
                 await self._bucket.acquire()
             attempts += 1
@@ -424,6 +595,101 @@ class LLMRouter:
                     continue
                 raise _ModelFailedError(f"http_{status}", attempts, retry_after=retry_after)
 
+            raise _ModelFailedError(f"http_{status}", attempts, bad_key=hosted and status == 401)
+
+    async def _stream_model(
+        self,
+        target: _Target,
+        messages: Sequence[LLMMessage],
+        *,
+        max_tokens: int,
+        temperature: float,
+        attempt_timeout_s: float,
+        deadline: float | None,
+    ) -> AsyncIterator[str | _Completion]:
+        """One model, streaming: yields deltas, then a `_Completion`. Retries (429/5xx, JSON mode) only
+        happen before the first byte of a 200 response; a failure later raises `_ModelFailedError`."""
+        hosted = target.endpoint == "hosted"
+        url = f"{self._base(target)}/chat/completions"
+        headers = {**self._headers(hosted=hosted), "Accept": "text/event-stream"}
+        json_mode = self._settings.llm_json_mode and target.key not in self._no_json_mode
+        json_fallback_used = False
+        retries = 0
+        attempts = 0
+        payload_messages = [{"role": m.role, "content": m.content} for m in messages]
+
+        while True:
+            body = self._request_body(
+                target,
+                payload_messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                json_mode=json_mode,
+                stream=True,
+            )
+            if hosted:
+                await self._bucket.acquire()
+            attempts += 1
+            sent = time.perf_counter()
+            status = 0
+            retry_header: str | None = None
+            try:
+                async with (
+                    asyncio.timeout(attempt_timeout_s),
+                    self._client.stream(
+                        "POST",
+                        url,
+                        json=body,
+                        headers=headers,
+                        timeout=httpx.Timeout(
+                            attempt_timeout_s, connect=min(CONNECT_TIMEOUT_S, attempt_timeout_s)
+                        ),
+                    ) as response,
+                ):
+                    status = response.status_code
+                    retry_header = response.headers.get("Retry-After")
+                    self._log_attempt(target, status, sent, attempts)
+                    if status == 200:
+                        parts: list[str] = []
+                        input_tokens = output_tokens = 0
+                        async for line in response.aiter_lines():
+                            delta, usage = _parse_stream_line(line)
+                            if usage is not None:
+                                input_tokens, output_tokens = usage
+                            if delta:
+                                parts.append(delta)
+                                yield delta
+                            if line.strip() == "data: [DONE]":
+                                break
+                        text = "".join(parts)
+                        if not text.strip():
+                            raise _ModelFailedError("bad_response", attempts)
+                        if json_fallback_used:
+                            self._no_json_mode.add(target.key)
+                            log.info("llm.json_mode_disabled", model=target.model, endpoint=target.endpoint)
+                        yield _Completion(text, input_tokens, output_tokens, attempts)
+                        return
+                    await response.aread()
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                self._log_attempt(target, "timeout", sent, attempts)
+                raise _ModelFailedError("timeout", attempts) from exc
+            except httpx.HTTPError as exc:
+                self._log_attempt(target, type(exc).__name__, sent, attempts)
+                raise _ModelFailedError("transport_error", attempts) from exc
+
+            if status in (400, 422) and json_mode and not json_fallback_used:
+                json_mode, json_fallback_used = False, True
+                continue
+            if status == 429 or status >= 500:
+                retry_after = parse_retry_after(retry_header)
+                if retries < MAX_RETRIES:
+                    delay = backoff_delay(retries, retry_after_s=retry_after, rng=self._rng)
+                    if deadline is not None and self._clock() + delay >= deadline:
+                        raise _ModelFailedError(f"http_{status}", attempts, retry_after=retry_after)
+                    retries += 1
+                    await self._sleep(delay)
+                    continue
+                raise _ModelFailedError(f"http_{status}", attempts, retry_after=retry_after)
             raise _ModelFailedError(f"http_{status}", attempts, bad_key=hosted and status == 401)
 
     @staticmethod

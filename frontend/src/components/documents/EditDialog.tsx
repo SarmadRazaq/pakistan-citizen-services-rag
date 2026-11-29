@@ -65,7 +65,7 @@ export function EditDialog({
     }
   };
 
-  const input = "rounded-md border border-border bg-bg px-2 py-1 text-fg";
+  const input = "min-h-10 rounded-md border border-control bg-surface px-2 py-1 text-fg";
   const fields: Array<{ key: Exclude<keyof Form, "jurisdiction">; label: string; type?: string; max?: number }> = [
     { key: "title", label: "Title", max: 300 },
     { key: "agency", label: "Agency", max: 80 },
@@ -78,19 +78,19 @@ export function EditDialog({
     <Dialog
       open={!!doc}
       onClose={onClose}
-      title="Edit document metadata"
+      title="Edit document details"
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
           <Button variant="primary" onClick={() => void save()} disabled={saving}>
-            {saving ? <Spinner small label="Saving…" /> : "Save"}
+            {saving ? <Spinner small label="Saving…" /> : "Save changes"}
           </Button>
         </>
       }
     >
       {doc && (
         <form
-          className="flex flex-col gap-3 text-sm"
+          className="flex flex-col gap-3"
           onSubmit={(e) => {
             e.preventDefault();
             void save();
@@ -100,7 +100,7 @@ export function EditDialog({
           {error && <ProblemAlert error={error} />}
           {fields.map((f) => (
             <div key={f.key} className="flex flex-col gap-1">
-              <label htmlFor={`${id}-${f.key}`} className="text-xs font-medium text-muted">
+              <label htmlFor={`${id}-${f.key}`} className="text-sm text-muted">
                 {f.label}
               </label>
               {f.key === "topic" && topicIsSelect ? (
@@ -136,14 +136,14 @@ export function EditDialog({
                 />
               )}
               {fieldErrors[f.key] && (
-                <p id={`${id}-${f.key}-err`} className="text-xs text-bad">
+                <p id={`${id}-${f.key}-err`} className="text-sm text-bad">
                   {fieldErrors[f.key]}
                 </p>
               )}
             </div>
           ))}
           <div className="flex flex-col gap-1">
-            <label htmlFor={`${id}-jur`} className="text-xs font-medium text-muted">
+            <label htmlFor={`${id}-jur`} className="text-sm text-muted">
               Province
             </label>
             <select

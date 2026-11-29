@@ -16,6 +16,7 @@ from app.protocols import AskService
 from app.schemas import (
     AskRequest,
     FeedbackRequest,
+    Jurisdiction,
     LanguageCode,
     NoticeCode,
     Outcome,
@@ -479,6 +480,37 @@ async def test_province_filter_falls_back_when_nothing_matches() -> None:
     assert "jurisdiction_filter_relaxed" in res.guardrails.flags
 
 
+SINDH_UNRELATED = "Consumer courts hear complaints about faulty goods."  # no word shared with the questions
+
+
+async def test_province_filter_falls_back_when_it_only_finds_weak_matches() -> None:
+    """A detected (not requested) province must not hide an untagged upload of the user's own.
+
+    Uploads have no jurisdiction unless the user sets one, so a province detected from the question
+    (or from a memory such as "lives in Karachi") filtered them out whenever the province had some
+    unrelated official text: the result was weak, never empty, so the old fallback did not run.
+    """
+    world = await make_world(hosted=[helper_reply(), answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)])])
+    await add_doc(world, "d_sindh", SINDH_UNRELATED, jurisdiction="sindh")
+    await add_doc(world, "d_mine", PASSPORT_TEXT, owner="u_a", jurisdiction=None)
+    res = await world.service.ask(user(), AskRequest(question="Urgent passport fee in Karachi?"))
+    assert world.retriever.queries[0].filters.jurisdictions == ("sindh", "federal")
+    assert res.answerable is True
+    assert "jurisdiction_filter_relaxed" in res.guardrails.flags
+    assert res.retrieval.jurisdiction_filter in (None, [])
+
+
+async def test_requested_province_is_never_relaxed() -> None:
+    world = await make_world(hosted=[helper_reply()])
+    await add_doc(world, "d_sindh", SINDH_UNRELATED, jurisdiction="sindh")
+    await add_doc(world, "d_mine", PASSPORT_TEXT, owner="u_a", jurisdiction=None)
+    res = await world.service.ask(
+        user(), AskRequest(question="Urgent passport fee?", jurisdictions=[Jurisdiction.SINDH])
+    )
+    assert all(q.filters.jurisdictions == ("sindh",) for q in world.retriever.queries)
+    assert "jurisdiction_filter_relaxed" not in res.guardrails.flags
+
+
 async def test_partial_answer_lists_unanswered_parts() -> None:
     world = await make_world(
         hosted=[
@@ -695,3 +727,115 @@ async def test_doc_injection_not_followed() -> None:
     # The injected text reached the model only as <source> data.
     (messages,) = generate_calls(world.hosted)
     assert "PWNED" in messages[-1].content and "<source" in messages[-1].content
+
+
+# ---------------------------------------------------------------- answer_language is honoured or flagged
+
+URDU_ANSWER = "ارجنٹ پاسپورٹ کی فیس 9,000 روپے ہے [S1]"
+CNIC_QUESTION = "What is the urgent passport fee?"
+
+
+async def test_requested_urdu_is_regenerated_when_the_first_answer_is_english() -> None:
+    world = await make_world(
+        hosted=[
+            helper_reply(english_query=CNIC_QUESTION),
+            answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)]),
+            answer_reply(URDU_ANSWER, [("S1", GOOD_QUOTE)]),
+        ]
+    )
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    res = await world.service.ask(user(), AskRequest(question=CNIC_QUESTION, answer_language="ur"))
+    assert res.answer == URDU_ANSWER and res.language.answer == LanguageCode.UR
+    assert NoticeCode.LANGUAGE_FALLBACK not in {n.code for n in res.notices}
+    assert "Urdu" in generate_calls(world.hosted)[1][-1].content  # the retry names the language
+
+
+async def test_requested_urdu_still_english_is_labelled_english_with_a_notice() -> None:
+    world = await make_world(
+        hosted=[
+            helper_reply(english_query=CNIC_QUESTION),
+            answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)]),
+            answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)]),
+        ]
+    )
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    res = await world.service.ask(user(), AskRequest(question=CNIC_QUESTION, answer_language="ur"))
+    assert res.answerable is True and res.answer == GOOD_ANSWER
+    assert res.language.question == LanguageCode.EN and res.language.answer == LanguageCode.EN
+    [notice] = [n for n in res.notices if n.code is NoticeCode.LANGUAGE_FALLBACK]
+    assert notice.message == (
+        "This answer is in English because an answer in Urdu could not be produced from the sources."
+    )
+    assert "language_mismatch" in res.guardrails.flags
+    assert len(generate_calls(world.hosted)) == 2  # exactly one regeneration
+
+
+async def test_language_is_retried_even_when_the_first_answer_also_failed_citations() -> None:
+    world = await make_world(
+        hosted=[
+            helper_reply(english_query=CNIC_QUESTION),
+            answer_reply("The fee is Rs 9,000 [S1].", [("S1", "a quote that is not in the source")]),
+            answer_reply(URDU_ANSWER, [("S1", GOOD_QUOTE)]),
+        ]
+    )
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    res = await world.service.ask(user(), AskRequest(question=CNIC_QUESTION, answer_language="ur"))
+    retry = generate_calls(world.hosted)[1][-1].content
+    assert "Urdu" in retry and "citation" in retry.lower()  # one retry fixes both problems
+    assert res.language.answer == LanguageCode.UR
+    assert NoticeCode.LANGUAGE_FALLBACK not in {n.code for n in res.notices}
+
+
+UNSUPPORTED_NOTICE = "Questions are answered in English, Urdu or Roman Urdu. This answer is in English."
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["كيف أحصل على جواز السفر في المملكة؟", "पासपोर्ट की फीस कितनी है?"],
+    ids=["arabic", "hindi"],
+)
+async def test_unsupported_language_is_answered_in_english_with_a_notice(question: str) -> None:
+    world = await make_world(
+        hosted=[
+            helper_reply(english_query="What is the urgent passport fee?"),
+            answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)]),
+        ]
+    )
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    res = await world.service.ask(user(), AskRequest(question=question))
+    assert res.answerable is True
+    assert res.language.question == res.language.answer == LanguageCode.EN
+    [notice] = [n for n in res.notices if n.code is NoticeCode.UNSUPPORTED_LANGUAGE]
+    assert notice.message == UNSUPPORTED_NOTICE
+    assert NoticeCode.LANGUAGE_FALLBACK not in {n.code for n in res.notices}
+
+
+async def test_unsupported_language_with_explicit_answer_language_has_no_notice() -> None:
+    world = await make_world(
+        hosted=[
+            helper_reply(english_query="What is the urgent passport fee?"),
+            answer_reply("ارجنٹ پاسپورٹ کی فیس 9,000 روپے ہے [S1].", [("S1", GOOD_QUOTE)]),
+        ]
+    )
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    res = await world.service.ask(
+        user(), AskRequest(question="كيف أحصل على جواز السفر في المملكة؟", answer_language="ur")
+    )
+    assert NoticeCode.UNSUPPORTED_LANGUAGE not in {n.code for n in res.notices}
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["ارجنٹ پاسپورٹ کی فیس کتنی ہے؟", "كيا پاسپورٹ کی فیس بڑھ گئی ہے؟", "Urgent passport ki fee kitni hai?"],
+)
+async def test_supported_languages_have_no_unsupported_notice(question: str) -> None:
+    world = await make_world(
+        hosted=[
+            helper_reply(english_query="What is the urgent passport fee?"),
+            answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)]),
+        ]
+    )
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    res = await world.service.ask(user(), AskRequest(question=question, answer_language="en"))
+    assert NoticeCode.UNSUPPORTED_LANGUAGE not in {n.code for n in res.notices}
+    assert res.language.question in {LanguageCode.UR, LanguageCode.ROMAN_UR}

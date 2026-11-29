@@ -11,7 +11,7 @@ export const MAX_QUESTION_CHARS = 2000;
 /** Mirrors `Settings.max_upload_mb` (app/config.py). */
 export const MAX_UPLOAD_MB = 50;
 
-/** Ingestion supported by the MVP (blueprint §16.1, slice 1). */
-export const SUPPORTED_EXTENSIONS = ["pdf", "docx", "html", "htm", "txt", "md"] as const;
-/** Listed in the contract but not ingested yet (stretch items 2 and 8). */
-export const COMING_SOON_EXTENSIONS = ["pptx", "jpg", "jpeg", "png"] as const;
+/** What the backend ingests (`ALLOWED_EXTENSIONS` in app/ingestion/validation.py). */
+export const SUPPORTED_EXTENSIONS = ["pdf", "docx", "pptx", "html", "htm", "txt", "md", "markdown"] as const;
+/** Images: the OCR path for standalone images is not enabled yet (stretch item D4). */
+export const COMING_SOON_EXTENSIONS = ["jpg", "jpeg", "png"] as const;

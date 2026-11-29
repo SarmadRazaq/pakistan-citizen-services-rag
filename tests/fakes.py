@@ -12,7 +12,7 @@ import asyncio
 import hashlib
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -235,6 +235,43 @@ class FakeLLM:
 
     async def available_models(self) -> list[str]:
         return [self.model]
+
+
+@dataclass
+class FakeStreamingLLM(FakeLLM):
+    """A FakeLLM that also streams: the scripted reply arrives in `chunk_size` pieces, then the LLMResult.
+
+    A scripted Exception is raised before the first delta (like a model failing at once), unless
+    `fail_after_deltas` is set: then the first `fail_after_deltas` pieces are yielded and the reply raises.
+    """
+
+    chunk_size: int = 7
+    fail_after_deltas: int | None = None
+    streamed: int = 0  # how many calls went through `stream`
+
+    async def stream(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        purpose: Literal["generate", "helper", "judge"],
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> AsyncIterator[str | LLMResult]:
+        self.streamed += 1
+        if self.fail_after_deltas is not None:
+            self.seen.append(list(messages))
+            reply = self.replies.pop(0) if self.replies else self.default
+            text = reply(messages) if callable(reply) and not isinstance(reply, Exception) else str(reply)
+            for i in range(self.fail_after_deltas):
+                yield text[i * self.chunk_size : (i + 1) * self.chunk_size]
+            raise AppError(ErrorCode.LLM_UNAVAILABLE, "The answer model stopped while writing.")
+        result = await self.complete(
+            messages, purpose=purpose, max_tokens=max_tokens, temperature=temperature, model=model
+        )
+        for i in range(0, len(result.text), self.chunk_size):
+            yield result.text[i : i + self.chunk_size]
+        yield result
 
 
 def make_payload(doc_id: str, text: str, **overrides: Any) -> ChunkPayload:

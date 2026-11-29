@@ -9,13 +9,20 @@ import type {
   AskRequest,
   AskResponse,
   Citation,
+  ConversationDetail,
+  ConversationOut,
   DocumentMetadata,
   DocumentOut,
+  EvalQuestionList,
+  EvalRunDetail,
+  EvalRunList,
   LanguageCode,
+  MemoryOut,
   MetricsSummary,
   Notice,
   Problem,
   RetrievedChunk,
+  StreamEvent,
   UserOut,
   Visibility,
 } from "./types";
@@ -28,6 +35,7 @@ export const mockUser: UserOut = {
   display_name: "Demo helpdesk",
   role: MOCK_ROLE,
   created_at: "2026-11-20T09:00:00Z",
+  is_guest: false,
   quota: {
     documents: 3,
     documents_limit: 50,
@@ -546,6 +554,52 @@ export const mockGuardrailBlock: Problem = {
 };
 
 
+// ------------------------------------------------------------------ a markdown answer (list + table)
+
+const LICENCE_CHUNKS = makeChunks(
+  [
+    {
+      doc: "d_mine_checklist",
+      text: "Driving licence renewal: bring the expired licence, the original CNIC and two passport-size photographs. Renewal is accepted up to one year after expiry.",
+    },
+    {
+      doc: "d_mine_checklist",
+      table: true,
+      text: "Licence type | Validity | Renewal fee\nMotorcycle | 5 years | Rs 1,000\nCar (LTV) | 5 years | Rs 1,500\nHeavy (HTV) | 3 years | Rs 2,000",
+    },
+    { doc: "d_pub_punjab_ombudsman", page: 2, text: "A complaint against a provincial agency may be filed in writing, online or by post, free of charge." },
+    ...FILLER,
+  ],
+  { used: 4, cited: [1, 2], top: 0.68 },
+);
+
+export const mockLicenceAnswer: AskResponse = {
+  ...mockPassportAnswer,
+  request_id: "01JDMOCKLICENCE0007",
+  trace_id: "lf_mock_licence",
+  answer:
+    "To renew a driving licence you need these documents [S1]:\n\n- Your **expired licence** (or a police report if it is lost)\n- The *original CNIC*\n- Two passport-size photographs\n\nRenewal is accepted up to one year after expiry [S1]. The fee depends on the licence type [S2]:\n\n| Licence type | Validity | Renewal fee |\n|---|---|---|\n| Motorcycle | 5 years | Rs 1,000 |\n| Car (LTV) | 5 years | Rs 1,500 |\n| Heavy (HTV) | 3 years | Rs 2,000 |\n\nCheck the latest fee on your provincial excise or police portal before you go.",
+  notices: [
+    {
+      code: "dated_information",
+      message: "Fees change often. Confirm the current amount with your provincial licensing authority.",
+    },
+  ],
+  language: { question: "en", answer: "en" },
+  citations: [
+    citationFor(LICENCE_CHUNKS[0], "S1", "bring the expired licence, the original CNIC and two passport-size photographs"),
+    citationFor(LICENCE_CHUNKS[1], "S2", "Car (LTV) | 5 years | Rs 1,500"),
+  ],
+  retrieval: {
+    ...mockPassportAnswer.retrieval,
+    query_variants: ["What documents do I need to renew my driving licence?"],
+    agency_filter: [],
+    chunks_used: 4,
+    chunks: LICENCE_CHUNKS,
+  },
+};
+
+
 function pickAnswer(body: AskRequest): AskResponse {
   const q = body.question;
   if (/ignore (all|previous|the above)|system prompt|jailbreak|developer mode/i.test(q)) {
@@ -554,6 +608,7 @@ function pickAnswer(body: AskRequest): AskResponse {
   if (/weather|mausam|cricket|recipe|movie/i.test(q)) return mockOffTopic;
   if (/[؀-ۿ]/.test(q)) return mockUrduAnswer;
   if (/landlord|evict|kiray|court|wakeel|lawyer|kya karna chahiye|kya karun/i.test(q)) return mockAdviceAnswer;
+  if (/licen[cs]e|documents do i need/i.test(q)) return mockLicenceAnswer;
   if (/passport|fee|fees/i.test(q)) return mockPassportAnswer;
   if (q === mockRefusal.retrieval.query_variants[0]) return mockRefusal;
   return {
@@ -599,7 +654,295 @@ function extOf(name: string): string {
   return name.split(".").pop()?.toLowerCase() ?? "";
 }
 
+// ------------------------------------------------------------------ chat (ADR 0002)
+// Conversations and memories live in localStorage so a reload restores them, like the real backend.
+
+const CHAT_KEY = "rag.mock.chat.v1";
+type ChatDb = { conversations: ConversationDetail[]; memories: MemoryOut[] };
+let chatDb: ChatDb | null = null;
+let idCounter = 0;
+const newId = (p: string) => `${p}_${Date.now().toString(36)}${(idCounter++).toString(36)}`;
+
+function seedChat(): ChatDb {
+  const ago = (days: number, hours = 0) => new Date(Date.now() - days * 86_400_000 - hours * 3_600_000).toISOString();
+  const mk = (title: string, when: string, question: string, response: AskResponse): ConversationDetail => {
+    const id = newId("c");
+    return {
+      id,
+      title,
+      created_at: when,
+      updated_at: when,
+      message_count: 2,
+      messages: [
+        { id: newId("m"), role: "user", content: question, created_at: when, response: null },
+        { id: newId("m"), role: "assistant", content: response.answer, created_at: when, response: { ...response, conversation_id: id } },
+      ],
+    };
+  };
+  return {
+    conversations: [
+      mk("Urgent passport fee", ago(0, 1), "Urgent passport banwane ki fee kitni hai?", mockPassportAnswer),
+      mk("شناختی کارڈ کی فیس", ago(1), "شناختی کارڈ کی تجدید کی فیس کتنی ہے؟", mockUrduAnswer),
+      mk("Landlord eviction without notice", ago(4), "Mera landlord mujhe bina notice ke ghar se nikal raha hai, mujhe kya karna chahiye?", mockAdviceAnswer),
+      mk("Renew driving licence", ago(21), "What documents do I need to renew my driving licence?", mockLicenceAnswer),
+    ],
+    memories: [{ id: newId("mem"), content: "Lives in Lahore, Punjab", created_at: ago(2), source: "auto" }],
+  };
+}
+
+function loadChat(): ChatDb {
+  if (chatDb) return chatDb;
+  try {
+    const raw = window.localStorage.getItem(CHAT_KEY);
+    if (raw) chatDb = JSON.parse(raw) as ChatDb;
+  } catch {
+    // unreadable: start over
+  }
+  chatDb ??= seedChat();
+  saveChat();
+  return chatDb;
+}
+
+function saveChat() {
+  try {
+    window.localStorage.setItem(CHAT_KEY, JSON.stringify(chatDb));
+  } catch {
+    // quota or blocked storage: the mock keeps working from memory
+  }
+}
+
+const brief = (c: ConversationDetail): ConversationOut => ({
+  id: c.id,
+  title: c.title,
+  created_at: c.created_at,
+  updated_at: c.updated_at,
+  message_count: c.message_count,
+});
+
+function findConv(id: string): ConversationDetail {
+  const c = loadChat().conversations.find((x) => x.id === id);
+  if (!c) throw problem(404, "not_found", "Not found", "Conversation not found.");
+  return c;
+}
+
+const abortError = () => new DOMException("The operation was aborted.", "AbortError");
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(abortError());
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function mockMemoryFrom(question: string): string | null {
+  const live = /\bi (?:live|am living) in ([A-Za-z][A-Za-z ,]{1,40})/i.exec(question);
+  if (live) return `Lives in ${live[1].trim().replace(/[ ,.]+$/, "")}`;
+  const applying = /\bi am applying for (?:an? |the )?([A-Za-z][A-Za-z ]{2,40})/i.exec(question);
+  if (applying) return `Applying for ${applying[1].trim()}`;
+  return null;
+}
+
+async function* mockAskStream(body: AskRequest, signal?: AbortSignal): AsyncGenerator<StreamEvent, void, void> {
+  await wait(250, signal);
+  if (body.question.length > 2000) {
+    throw problem(422, "question_too_long", "Question too long", "Questions are limited to 2000 characters.");
+  }
+  const picked = pickAnswer(body); // a guardrail block throws here, before the stream "opens"
+  const db = loadChat();
+  let conv = body.conversation_id ? findConv(body.conversation_id) : undefined;
+  const now = new Date().toISOString();
+  if (!conv) {
+    const title = body.question.length > 60 ? `${body.question.slice(0, 57)}...` : body.question;
+    conv = { id: newId("c"), title, created_at: now, updated_at: now, message_count: 0, messages: [] };
+    db.conversations.unshift(conv);
+  }
+  conv.messages.push({ id: newId("m"), role: "user", content: body.question, created_at: now, response: null });
+  conv.message_count += 1;
+  conv.updated_at = now;
+  saveChat();
+
+  const requestId = `01JDMOCKSTREAM${Date.now().toString(36).toUpperCase().slice(-6)}`;
+  yield { type: "meta", request_id: requestId, conversation_id: conv.id };
+
+  yield { type: "status", stage: "understanding" };
+  await wait(650, signal);
+  yield { type: "status", stage: "searching" };
+  await wait(900, signal);
+
+  // Demo hooks: "withdraw" streams a draft and then a refusal; "reset" restarts the draft once.
+  const withdraw = /withdraw/i.test(body.question);
+  const final: AskResponse = withdraw
+    ? {
+        ...mockRefusal,
+        answer: "I could not verify this answer against the official documents, so it was withdrawn.",
+        refusal_reason: "guardrail_output",
+        guardrails: { input: "passed", output: "refused", flags: [] },
+      }
+    : picked;
+  if (final.answerable || withdraw) {
+    yield { type: "status", stage: "writing" };
+    const text = withdraw ? mockPassportAnswer.answer : picked.answer;
+    const tokens = text.match(/\s+|\S+/g) ?? [];
+    const restartAt = /reset/i.test(body.question) ? Math.floor(tokens.length * 0.35) : -1;
+    let restarted = false;
+    for (let i = 0; i < tokens.length; i++) {
+      if (!restarted && i === restartAt) {
+        // The guard asked for a regeneration: clear the draft and write it again from the top.
+        restarted = true;
+        yield { type: "draft_reset" };
+        await wait(500, signal);
+        i = 0;
+      }
+      yield { type: "draft", delta: tokens[i] };
+      if (/\S/.test(tokens[i])) await wait(28, signal);
+    }
+  }
+  yield { type: "status", stage: "checking" };
+  await wait(700, signal);
+
+  const messageId = newId("m");
+  const response: AskResponse = { ...final, request_id: requestId, conversation_id: conv.id, message_id: messageId };
+  const doneAt = new Date().toISOString();
+  conv.messages.push({ id: messageId, role: "assistant", content: response.answer, created_at: doneAt, response });
+  conv.message_count += 1;
+  conv.updated_at = doneAt;
+  if (body.use_memory !== false) {
+    const fact = mockMemoryFrom(body.question);
+    if (fact && !db.memories.some((m) => m.content === fact)) {
+      db.memories.unshift({ id: newId("mem"), content: fact, created_at: doneAt, source: "auto" });
+    }
+  }
+  saveChat();
+  yield { type: "final", response };
+}
+
+/** A short, soft 440 Hz tone as a WAV, long enough to hear play/stop; stands in for TTS output. */
+function mockSpeechBlob(text: string): Blob {
+  const rate = 8000;
+  const seconds = Math.min(4, Math.max(1.2, text.length / 60));
+  const n = Math.floor(rate * seconds);
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (o: number, s: string) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF");
+  v.setUint32(4, 36 + n * 2, true);
+  str(8, "WAVEfmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  str(36, "data");
+  v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const env = Math.min(1, i / 400, (n - i) / 400) * (0.5 + 0.5 * Math.sin(i / 1500));
+    v.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 2500 * env), true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+const chatApi: Pick<
+  Api,
+  | "askStream"
+  | "feedback"
+  | "listConversations"
+  | "getConversation"
+  | "renameConversation"
+  | "deleteConversation"
+  | "deleteAllConversations"
+  | "listMemories"
+  | "addMemory"
+  | "deleteMemory"
+  | "clearMemories"
+  | "transcribe"
+  | "speech"
+> = {
+  askStream: mockAskStream,
+  async feedback() {
+    await sleep(150);
+  },
+  async listConversations(opts) {
+    await sleep(350);
+    const needle = opts?.q?.trim().toLowerCase();
+    const items = loadChat()
+      .conversations.slice()
+      .filter((c) => !needle || c.title.toLowerCase().includes(needle))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+      .map(brief);
+    return { items, next_cursor: null };
+  },
+  async getConversation(id) {
+    await sleep(300);
+    const c = findConv(id);
+    return { ...brief(c), messages: c.messages.map((m) => ({ ...m })) };
+  },
+  async renameConversation(id, title) {
+    await sleep(150);
+    const c = findConv(id);
+    c.title = title.trim().slice(0, 120) || c.title;
+    saveChat();
+    return brief(c);
+  },
+  async deleteConversation(id) {
+    await sleep(150);
+    findConv(id);
+    loadChat().conversations = loadChat().conversations.filter((c) => c.id !== id);
+    saveChat();
+  },
+  async deleteAllConversations() {
+    await sleep(200);
+    loadChat().conversations = [];
+    saveChat();
+  },
+  async listMemories() {
+    await sleep(200);
+    return { items: loadChat().memories.map((m) => ({ ...m })) };
+  },
+  async addMemory(content) {
+    await sleep(150);
+    const text = content.trim();
+    if (text.length < 1 || text.length > 200) {
+      throw problem(422, "validation_error", "Invalid memory", "A memory is 1 to 200 characters.");
+    }
+    const m: MemoryOut = { id: newId("mem"), content: text, created_at: new Date().toISOString(), source: "manual" };
+    loadChat().memories.unshift(m);
+    saveChat();
+    return { ...m };
+  },
+  async deleteMemory(id) {
+    await sleep(120);
+    loadChat().memories = loadChat().memories.filter((m) => m.id !== id);
+    saveChat();
+  },
+  async clearMemories() {
+    await sleep(150);
+    loadChat().memories = [];
+    saveChat();
+  },
+  async transcribe(audio) {
+    await sleep(900);
+    if (audio.size === 0) throw problem(422, "empty_audio", "No audio", "The recording was empty.");
+    return { text: "Urgent passport banwane ki fee kitni hai?" };
+  },
+  async speech(text) {
+    await sleep(500);
+    return mockSpeechBlob(text);
+  },
+};
+
+
 export const mockApi: Api = {
+  ...chatApi,
   async login(email, password) {
     await sleep(300);
     if (!email || !password) throw problem(422, "validation_failed", "Request validation failed", "Email and password are required.");
@@ -647,7 +990,7 @@ export const mockApi: Api = {
   async uploadDocument(file: File, opts: UploadOptions) {
     await sleep(600 + Math.random() * 600);
     const ext = extOf(file.name);
-    if (["pptx", "jpg", "jpeg", "png"].includes(ext)) {
+    if (["jpg", "jpeg", "png"].includes(ext)) {
       throw problem(415, "unsupported_media_type", "Unsupported media type", `.${ext} files are not supported yet.`);
     }
     if (!["pdf", "docx", "html", "htm", "txt", "md"].includes(ext)) {
@@ -743,5 +1086,27 @@ export const mockApi: Api = {
       provider_mix: admin ? { "gpt-4.1-mini": 120, "gpt-4o-mini": 22 } : null,
     };
     return summary;
+  },
+  // The saved-run data is a separate chunk, loaded only here (mock mode), never in the real build path.
+  async evalRuns() {
+    await sleep(350);
+    const { MOCK_EVAL_RUNS } = await import("./evals-mock-data");
+    const items: EvalRunList["items"] = MOCK_EVAL_RUNS;
+    return { items };
+  },
+  async evalRun(name) {
+    await sleep(300);
+    const { MOCK_EVAL_DETAILS } = await import("./evals-mock-data");
+    const detail: EvalRunDetail | undefined = MOCK_EVAL_DETAILS[name];
+    if (!detail) throw problem(404, "not_found", "Not found", "No such evaluation run.");
+    return detail;
+  },
+  async evalQuestions(name, config) {
+    await sleep(300);
+    const { MOCK_EVAL_DETAILS, MOCK_EVAL_QUESTIONS } = await import("./evals-mock-data");
+    const detail: EvalRunDetail | undefined = MOCK_EVAL_DETAILS[name];
+    if (!detail || !(config in detail.configs)) throw problem(404, "not_found", "Not found", "No such configuration in this run.");
+    const result: EvalQuestionList = { items: MOCK_EVAL_QUESTIONS[name]?.[config] ?? [] };
+    return result;
   },
 };

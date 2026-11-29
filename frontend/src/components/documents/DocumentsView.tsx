@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 
@@ -21,7 +22,7 @@ function inScope(d: DocumentOut, scope: Scope): boolean {
 }
 
 export function DocumentsView() {
-  const { isAdmin } = useSession();
+  const { isAdmin, isGuest } = useSession();
   const toast = useToast();
   const router = useRouter();
   const params = useSearchParams();
@@ -85,7 +86,7 @@ export function DocumentsView() {
     api
       .getDocument(highlight)
       .then((d) => setItems((xs) => (xs.some((x) => x.id === d.id) ? xs : [d, ...xs])))
-      .catch(() => toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted." }));
+      .catch(() => toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted. Refresh the list." }));
   }, [highlight, loading, items, toast]);
 
   const upsert = useCallback(
@@ -107,11 +108,11 @@ export function DocumentsView() {
     setItems((xs) => xs.filter((x) => x.id !== doc.id)); // optimistic: the row goes immediately
     try {
       await api.deleteDocument(doc.id);
-      toast({ tone: "ok", title: "Document deleted", detail: `${doc.file_name} and its chunks were removed from search.` });
+      toast({ tone: "ok", title: "Document deleted", detail: `${doc.file_name} was removed from search.` });
     } catch (err) {
       setItems(snapshot);
       const e = err instanceof ApiError ? err : null;
-      toast({ tone: "bad", title: e?.title ?? "Delete failed", detail: e?.detail });
+      toast({ tone: "bad", title: e?.title ?? "Could not delete the document", detail: e?.detail ?? "Try again." });
     }
   };
 
@@ -145,22 +146,31 @@ export function DocumentsView() {
   const canModify = (d: DocumentOut) => d.visibility === "private" || isAdmin;
 
   return (
-    <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 xl:flex-row xl:items-start">
+    <div className="mx-auto flex max-w-[1200px] flex-col gap-10 px-4 py-6 xl:flex-row xl:items-start">
       <div className="xl:w-[380px] xl:shrink-0">
         <UploadPanel isAdmin={isAdmin} onDocument={upsert} />
       </div>
 
-      <section aria-labelledby="docs-heading" className="min-w-0 flex-1 rounded-xl border border-border bg-surface p-4">
+      <section aria-labelledby="docs-heading" className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h1 id="docs-heading" className="text-lg font-semibold">
+          <h1 id="docs-heading" className="text-2xl font-bold">
             Documents
           </h1>
-          <Button variant="ghost" onClick={() => void load(scope)} disabled={loading}>
-            Refresh
+          <Button variant="secondary" size="sm" onClick={() => void load(scope)} disabled={loading}>
+            Refresh the list
           </Button>
         </div>
+        {isGuest && (
+          <p className="mt-2 max-w-[68ch] text-muted">
+            Documents you upload are tied to this browser until you{" "}
+            <Link href="/signup" className="text-accent underline underline-offset-4">
+              create an account
+            </Link>
+            .
+          </p>
+        )}
 
-        <div role="tablist" aria-label="Document scope" className="mt-2 flex gap-1 border-b border-border">
+        <div role="tablist" aria-label="Document scope" className="mt-4 flex gap-5 border-b border-border">
           {SCOPE_OPTIONS.map((o, i) => {
             const selected = scope === o.value;
             return (
@@ -181,8 +191,8 @@ export function DocumentsView() {
                 }}
                 onKeyDown={(e) => onTabKey(e, i)}
                 className={cx(
-                  "-mb-px border-b-2 px-3 py-1.5 text-sm font-medium",
-                  selected ? "border-accent text-accent" : "border-transparent text-muted hover:text-fg",
+                  "-mb-px min-h-11 border-b-[3px] py-1",
+                  selected ? "border-accent font-bold text-fg" : "border-transparent text-muted hover:text-fg",
                 )}
               >
                 {o.label}
@@ -198,33 +208,42 @@ export function DocumentsView() {
           {error ? (
             <ProblemAlert error={error} />
           ) : loading ? (
-            <p className="py-6 text-center text-sm text-muted">
+            <p className="py-6 text-muted">
               <Spinner small label="Loading documents…" />
             </p>
           ) : items.length === 0 ? (
-            <p className="py-6 text-center text-sm text-muted">
-              {scope === "mine" ? "You have not uploaded anything yet." : "No documents in this scope."}
+            <p className="py-6 text-muted">
+              {scope === "mine" ? "You have not uploaded any documents yet." : "There are no documents here yet."}
             </p>
           ) : (
-            <div className="relative overflow-x-auto">
-              <table className="w-full min-w-[960px] border-collapse text-sm">
-                <caption className="sr-only">Documents you can read, {SCOPE_OPTIONS.find((o) => o.value === scope)?.label}</caption>
-                <thead>
-                  <tr className="border-b border-border text-start text-xs uppercase tracking-wide text-muted">
-                    {["Source", "Document", "Agency", "Province", "Topic", "Date", "Ver.", "Chunks", "Lang.", "Size", "Status"].map(
-                      (h) => (
-                        <th key={h} scope="col" className="px-2 py-2 text-start font-semibold">
-                          {h}
-                        </th>
-                      ),
-                    )}
-                    <th scope="col" className="px-2 py-2 text-end font-semibold">
-                      <span className="sr-only">Actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((d) => (
+            <table className="w-full border-collapse">
+              <caption className="sr-only">Documents you can read, {SCOPE_OPTIONS.find((o) => o.value === scope)?.label}</caption>
+              <thead>
+                <tr className="border-b border-border text-start text-sm text-muted">
+                  <th scope="col" className="py-2 pe-3 text-start font-normal">
+                    Document
+                  </th>
+                  <th scope="col" className="py-2 text-start font-normal">
+                    Status
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((d) => {
+                  const about = [
+                    d.agency,
+                    d.jurisdiction ? JURISDICTION_LABEL[d.jurisdiction] : null,
+                    d.topic,
+                    d.effective_date ? formatDate(d.effective_date) : null,
+                  ].filter(Boolean);
+                  const file = [
+                    `version ${d.version}`,
+                    d.chunk_count != null ? `${d.chunk_count} passages` : null,
+                    d.language ? LANGUAGE_LABEL[d.language] : null,
+                    d.is_ocr ? "scanned" : null,
+                    formatBytes(d.size_bytes),
+                  ].filter(Boolean);
+                  return (
                     <tr
                       key={d.id}
                       ref={(el) => {
@@ -233,87 +252,77 @@ export function DocumentsView() {
                       }}
                       tabIndex={highlight === d.id ? -1 : undefined}
                       className={cx(
-                        "border-b border-border/70 align-top",
-                        highlight === d.id && "bg-accent/10 outline-2 outline-accent",
+                        "border-b border-border align-top",
+                        highlight === d.id && "bg-accent-tint outline-2 outline-accent",
                       )}
                     >
-                      <td className="px-2 py-2">
-                        <ScopeBadge scope={d.visibility} />
-                      </td>
-                      <td className="min-w-[15rem] max-w-[22rem] px-2 py-2">
-                        <p className="font-medium [overflow-wrap:anywhere]" dir="auto">
-                          {d.file_name}
+                      <td className="py-3 pe-3">
+                        <p className="flex flex-wrap items-center gap-2">
+                          <ScopeBadge scope={d.visibility} />
+                          <span className="font-bold [overflow-wrap:anywhere]" dir="auto">
+                            {d.file_name}
+                          </span>
                         </p>
                         {d.title && (
-                          <p className="text-xs text-muted" dir="auto" lang={d.language === "ur" ? "ur" : undefined}>
+                          <p className="mt-0.5" dir="auto" lang={d.language === "ur" ? "ur" : undefined}>
                             {d.title}
                           </p>
                         )}
-                        {d.error && <p className="mt-0.5 text-xs text-bad">{d.error}</p>}
-                        {d.source_url && (
-                          <a
-                            href={d.source_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-xs text-accent underline underline-offset-2"
-                          >
-                            source<span className="sr-only"> (opens in a new tab)</span> ↗
-                          </a>
-                        )}
+                        {d.error && <p className="mt-0.5 text-bad">{d.error}</p>}
+                        {about.length > 0 && <p className="mt-0.5 text-sm text-muted">{about.join(", ")}</p>}
+                        <p className="text-sm text-muted">{file.join(", ")}</p>
+                        <p className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
+                          {d.source_url && (
+                            <a
+                              href={d.source_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-accent underline underline-offset-4"
+                            >
+                              Open the original<span className="sr-only"> (opens in a new tab)</span>
+                            </a>
+                          )}
+                          {canModify(d) && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setEditing(d)}
+                                aria-label={`Edit ${d.file_name}`}
+                                className="min-h-9 text-accent underline underline-offset-4"
+                              >
+                                Edit details
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleting(d)}
+                                aria-label={`Delete ${d.file_name}`}
+                                disabled={d.status === "DELETING"}
+                                className="min-h-9 text-bad underline underline-offset-4 disabled:opacity-60"
+                              >
+                                Delete
+                              </button>
+                            </>
+                          )}
+                        </p>
                       </td>
-                      <td className="px-2 py-2">{d.agency ?? "—"}</td>
-                      <td className="px-2 py-2">{d.jurisdiction ? JURISDICTION_LABEL[d.jurisdiction] : "—"}</td>
-                      <td className="px-2 py-2">{d.topic ?? "—"}</td>
-                      <td className="whitespace-nowrap px-2 py-2">{formatDate(d.effective_date)}</td>
-                      <td className="px-2 py-2 tabular-nums">v{d.version}</td>
-                      <td className="px-2 py-2 tabular-nums">{d.chunk_count ?? "—"}</td>
-                      <td className="px-2 py-2">
-                        {d.language ? (
-                          <span lang={d.language === "ur" ? "ur" : undefined} className="ui-ur">
-                            {LANGUAGE_LABEL[d.language]}
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                        {d.is_ocr && <span className="ms-1 text-xs text-muted">(OCR)</span>}
-                      </td>
-                      <td className="whitespace-nowrap px-2 py-2 tabular-nums">{formatBytes(d.size_bytes)}</td>
-                      <td className="px-2 py-2">
+                      <td className="py-3">
                         <StatusBadge status={d.status} />
                         {d.progress && d.status !== "READY" && (
-                          <p className="mt-0.5 text-xs text-muted">
-                            {d.progress.pages_done}/{d.progress.pages_total} pages
+                          <p className="mt-0.5 text-sm text-muted">
+                            {d.progress.pages_done} of {d.progress.pages_total} pages
                           </p>
                         )}
                       </td>
-                      <td className="whitespace-nowrap px-2 py-2 text-end">
-                        {canModify(d) && (
-                          <span className="inline-flex gap-1">
-                            <Button size="sm" onClick={() => setEditing(d)} aria-label={`Edit ${d.file_name}`}>
-                              Edit
-                            </Button>
-                            <Button
-                              variant="dangerOutline"
-                              size="sm"
-                              onClick={() => setDeleting(d)}
-                              aria-label={`Delete ${d.file_name}`}
-                              disabled={d.status === "DELETING"}
-                            >
-                              Delete
-                            </Button>
-                          </span>
-                        )}
-                      </td>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  );
+                })}
+              </tbody>
+            </table>
           )}
           {cursor && !loading && (
-            <div className="mt-3 text-center">
+            <div className="mt-3">
               <Button onClick={() => void loadMore()} disabled={loadingMore}>
-                {loadingMore ? <Spinner small label="Loading…" /> : "Load more"}
+                {loadingMore ? <Spinner small label="Loading…" /> : "Show more documents"}
               </Button>
             </div>
           )}
@@ -329,25 +338,25 @@ export function DocumentsView() {
         footer={
           <>
             <Button onClick={() => setDeleting(null)} autoFocus>
-              Cancel
+              Keep it
             </Button>
             <Button variant="danger" onClick={() => void confirmDelete()}>
-              Delete
+              Delete document
             </Button>
           </>
         }
       >
         {deleting && (
-          <div className="text-sm">
-            <p className="break-all font-medium" dir="auto">
+          <div>
+            <p className="break-all font-bold" dir="auto">
               {deleting.file_name}
             </p>
             <p className="mt-2 text-fg">
-              The document and {deleting.chunk_count != null ? `all ${deleting.chunk_count} of its chunks` : "all of its chunks"}{" "}
+              The document and {deleting.chunk_count != null ? `all ${deleting.chunk_count} of its passages` : "all of its passages"}{" "}
               are removed from search. Answers will no longer cite it. This cannot be undone.
             </p>
             {deleting.visibility === "public" && (
-              <p className="mt-2 font-medium text-bad">This is an official source: it disappears for every user.</p>
+              <p className="mt-2 font-bold text-bad">This is an official document: it disappears for every user.</p>
             )}
           </div>
         )}

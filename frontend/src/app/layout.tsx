@@ -1,12 +1,16 @@
 import type { Metadata, Viewport } from "next";
-import { Noto_Nastaliq_Urdu } from "next/font/google";
+import { Geist, Geist_Mono, Noto_Nastaliq_Urdu } from "next/font/google";
 
 import { ToastProvider } from "@/components/Toast";
 
 import "./globals.css";
 
+// Geist carries all Latin UI text, Geist Mono the code and numbers; Urdu is set in Nastaliq below.
+const geist = Geist({ subsets: ["latin"], display: "swap", variable: "--font-geist" });
+const geistMono = Geist_Mono({ subsets: ["latin"], display: "swap", variable: "--font-geist-mono" });
+
 // Nastaliq for every element marked lang="ur" (see globals.css). Only the Arabic subset is
-// loaded, and no metric fallback is generated, so Latin text keeps the system UI font.
+// loaded, and no metric fallback is generated, so Latin text keeps the UI font.
 const nastaliq = Noto_Nastaliq_Urdu({
   subsets: ["arabic"],
   weight: ["400", "700"],
@@ -25,14 +29,14 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#f4f6fa" },
-    { media: "(prefers-color-scheme: dark)", color: "#0b1220" },
+    { media: "(prefers-color-scheme: light)", color: "#fafafa" },
+    { media: "(prefers-color-scheme: dark)", color: "#09090b" },
   ],
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={nastaliq.variable}>
+    <html lang="en" className={`${geist.variable} ${geistMono.variable} ${nastaliq.variable}`}>
       <body className="min-h-screen antialiased">
         <ToastProvider>{children}</ToastProvider>
       </body>

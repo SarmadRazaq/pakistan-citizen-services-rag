@@ -1,6 +1,6 @@
 "use client";
 
-import { usePathname, useRouter } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { api } from "@/lib/client";
@@ -13,6 +13,8 @@ type SessionValue = {
   error: ApiError | null;
   loading: boolean;
   isAdmin: boolean;
+  /** True for the automatic, sign-up-free session (`user.is_guest`). */
+  isGuest: boolean;
   logout: () => Promise<void>;
 };
 
@@ -21,6 +23,7 @@ const SessionContext = createContext<SessionValue>({
   error: null,
   loading: true,
   isAdmin: false,
+  isGuest: false,
   logout: async () => {},
 });
 
@@ -30,24 +33,26 @@ export function useSession() {
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const pathname = usePathname();
   const [user, setUser] = useState<UserOut | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
+    // A 401 means the cookie was missing or stale. The BFF mints a fresh guest on the next call,
+    // so retry once; after that leave `user` null (no redirect: signing in is optional).
     api
       .me()
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) return api.me();
+        throw err;
+      })
       .then((u) => {
         if (!cancelled) setUser(u);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          router.replace(`/login?next=${encodeURIComponent(pathname || "/")}`);
-          return;
-        }
+        if (err instanceof ApiError && err.status === 401) return;
         setError(err instanceof ApiError ? err : null);
       })
       .finally(() => {
@@ -64,13 +69,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     try {
       await api.logout();
     } finally {
-      router.replace("/login");
-      router.refresh();
+      router.replace("/");
+      router.refresh(); // the proxy hands this browser a new guest session
     }
   }, [router]);
 
   const value = useMemo<SessionValue>(
-    () => ({ user, error, loading, isAdmin: user?.role === "admin", logout }),
+    () => ({ user, error, loading, isAdmin: user?.role === "admin", isGuest: user?.is_guest ?? false, logout }),
     [user, error, loading, logout],
   );
 

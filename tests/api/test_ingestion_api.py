@@ -371,3 +371,26 @@ async def test_patch_during_job_is_409(
     held.embedder.gate.set()
     await held.service.drain()
     assert (await bg_client.get(r.headers["location"])).json()["status"] == "READY"
+
+
+@pytest.mark.parametrize(("field", "size"), [("title", 301), ("agency", 81), ("topic", 61)])
+async def test_upload_metadata_over_the_limit_is_422_naming_the_field(
+    client: httpx.AsyncClient, field: str, size: int
+) -> None:
+    r = await client.post(DOCS, files=files("a.txt", TEXT, "text/plain"), data={field: "x" * size})
+    assert r.status_code == 422
+    body = r.json()
+    assert body["code"] == "validation_failed" and body["request_id"]
+    assert [e["loc"] for e in body["errors"]] == [["form", field]]
+    patched = await client.patch(f"{DOCS}/d_none", json={field: "x" * size})
+    assert patched.status_code == 422  # same envelope as PATCH
+
+
+@pytest.mark.parametrize("offset", ["9" * 20, "1000001", "9" * 5000])
+async def test_huge_documents_cursor_is_a_422_not_a_500(client: httpx.AsyncClient, offset: str) -> None:
+    import base64
+
+    cursor = base64.urlsafe_b64encode(f"o:{offset}".encode()).decode().rstrip("=")
+    r = await client.get(DOCS, params={"cursor": cursor})
+    assert r.status_code == 422
+    assert r.json()["code"] == "validation_failed" and r.json()["detail"] == "Invalid cursor."

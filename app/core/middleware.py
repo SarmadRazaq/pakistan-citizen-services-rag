@@ -68,6 +68,7 @@ class RequestContextMiddleware:
         candidate = incoming.decode("latin-1") if incoming else ""
         request_id = candidate if _VALID_REQUEST_ID.match(candidate) else new_request_id()
         set_request_id(request_id)
+        scope["request_id"] = request_id  # survives the context reset, for the outer 500 handler
         started = time.perf_counter()
         status_code = 500
 

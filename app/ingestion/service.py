@@ -139,6 +139,9 @@ class _IndexReport:
     written: list[str] = field(default_factory=list)
 
 
+MAX_CURSOR_OFFSET = 1_000_000  # a larger offset is malformed (and would overflow the DB integer)
+
+
 def _encode_cursor(offset: int) -> str:
     return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode().rstrip("=")
 
@@ -150,7 +153,7 @@ def _decode_cursor(cursor: str | None) -> int:
         raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
         prefix, _, value = raw.partition(":")
         offset = int(value)
-        if prefix != "o" or offset < 0:
+        if prefix != "o" or not 0 <= offset <= MAX_CURSOR_OFFSET:
             raise ValueError(cursor)
         return offset
     except (ValueError, binascii.Error, UnicodeDecodeError):

@@ -12,12 +12,40 @@ Every answer comes only from official documents, with a citation and the documen
 
 Built with **FastAPI**, a **LangGraph** answer pipeline, **Qdrant** hybrid search (dense + sparse, RRF, reranking), hosted OpenAI models for chat and embeddings plus a local GPU reranker (see DESIGN.md §4.7), and a **Next.js** frontend. Upload a document in the web app and the whole pipeline runs: validate → extract (OCR for scans) → clean → chunk → embed → store. Ask a question and you get a cited answer, the retrieved chunks with their scores, or a clear refusal.
 
+## What the web app does
+
+- **No sign-up needed.** The first visit gets a private guest session tied to that browser (`POST /api/v1/auth/guest`). Guests can chat, upload private documents and give feedback. Signing up is optional; it keeps your chats and uploads across devices.
+- **Chat:**
+  - answers stream in as they are written;
+  - each answer shows its citations and a **Sources** panel with every retrieved chunk, the chunk count and each chunk's similarity and rerank scores;
+  - answers come in the language of the question (English, Urdu script or Roman Urdu) unless you choose one.
+- **Chat history:** saved chats in the sidebar, with search across all of them. Leaving a chat while an answer is being written doesn't lose it: come back and it shows "Still answering…" until the answer arrives.
+- **Memories:** short facts about you ("I live in Lahore") that later answers can use. They can be viewed and deleted in Settings, and never hold CNIC, passport or phone numbers.
+- **Voice:** dictate a question with the microphone button, and have an answer read aloud.
+- **Documents, Evaluation, Metrics:** your uploads and the official corpus, saved evaluation runs, and request metrics (latency p50/p95, tokens, cost per question, error rate).
+
+## Screenshots
+
+Swagger UI (`http://127.0.0.1:8000/docs`), from the running service:
+
+| | |
+|---|---|
+| All routes | [docs/screenshots/swagger-overview.png](docs/screenshots/swagger-overview.png) |
+| `POST /api/v1/ask` | [docs/screenshots/swagger-ask.png](docs/screenshots/swagger-ask.png) |
+| `POST /api/v1/documents` (upload) | [docs/screenshots/swagger-upload.png](docs/screenshots/swagger-upload.png) |
+| `GET /api/v1/documents` (list) | [docs/screenshots/swagger-list-documents.png](docs/screenshots/swagger-list-documents.png) |
+| `DELETE /api/v1/documents/{document_id}` | [docs/screenshots/swagger-delete-document.png](docs/screenshots/swagger-delete-document.png) |
+
+![Swagger UI: all routes](docs/screenshots/swagger-overview.png)
+
 ## Documents in this repo
 
 | File | What it is |
 |---|---|
 | [DESIGN.md](DESIGN.md) | Architecture, flows, and the justification of every design decision |
 | [EVAL.md](EVAL.md) | Golden set, metrics, configuration comparison, failure analysis |
+| [AI_USAGE.md](AI_USAGE.md) | AI tools and models used to build the project, their configuration, prompts and chat history |
+| [docs/qa/](docs/qa/) | Edge-case testing report and exploratory API session log, with every bug found and its fix |
 | [docs/REQUIREMENTS_CHECKLIST.md](docs/REQUIREMENTS_CHECKLIST.md) | Every requirement of the brief and rubric, with where it is met |
 | [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr/) | Domain terms and hard-to-reverse decisions |
 | [notebooks/](notebooks/) | Step-by-step pipeline notebooks: extraction, chunking, embedding and retrieval, answering |
@@ -70,6 +98,10 @@ npm run dev                    # http://localhost:3000
 
 `NEXT_PUBLIC_USE_MOCKS=1` runs the UI with no backend, from built-in mock data.
 
+The **Evaluation** page (`/evaluation`, in the sidebar between Documents and Metrics) shows the saved evaluation runs
+from `evals/results/` (`EVAL_RESULTS_DIR`): configuration comparison, per-language and per-type tables and the failed
+questions. It reads `GET /api/v1/evals/runs`, `/runs/{name}` and `/runs/{name}/questions?config=`; nothing is re-run.
+
 ### 4. Tests
 
 ```powershell
@@ -85,6 +117,8 @@ One command runs the whole evaluation and saves the results under `evals/results
 ```powershell
 .\.venv\Scripts\python -m evals.run --split test
 ```
+
+Add `--ragas` to also score faithfulness, factual correctness and context precision with RAGAS. It needs the optional extras: `uv pip install --python .venv -r requirements-eval.in`. Add `--no-cache` after changing the service, so answers are fetched fresh instead of from `evals/.cache/`.
 
 See [EVAL.md](EVAL.md) "How to reproduce" for the eval account, the configurations it compares and the offline re-scoring mode.
 

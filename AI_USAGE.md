@@ -1,0 +1,77 @@
+# AI usage
+
+This project was built with heavy use of AI coding assistants. This file records which tools and models were used, how they were configured, what they were asked to do, and how their output was checked. It covers the development tools. The models the *service itself* calls at runtime are in [DESIGN.md](DESIGN.md) §4.7.
+
+## Tools and models used to build the project
+
+| Tool | Model | Used for |
+|---|---|---|
+| Claude Code (desktop app, Code tab) | Claude Opus (`claude-opus-5-5`) | Planning, design, reviews, debugging, running the evaluation, live testing in the built-in browser, writing the documentation |
+| Claude Code subagents | Claude Sonnet (`model: sonnet`) | Implementation: each fix or feature was handed to a Sonnet agent with a written brief, then checked by the main session |
+| context7 (MCP server) | none | Current library docs (FastAPI, LangGraph, Qdrant, pydantic, Next.js 16) before writing code against a library |
+| Built-in browser (Claude Code) | none | Running the UI, reproducing bugs, measuring layouts at phone width, checking fixes live |
+| Playwright (headless Chromium) | none | The Swagger screenshots in `docs/screenshots/` |
+
+## Configuration
+
+Project instructions for the assistant are in [CLAUDE.md](CLAUDE.md). The rules that shaped the work:
+
+- **Model split:** planning, design and review of plans run in the main session on Opus. Implementation is delegated to Sonnet agents (`sweetclaude:implementer`, `sweetclaude:test-writer`, or an Agent call with `model: "sonnet"`).
+- **Workflow:** SweetClaude (state in `.sweetclaude/state/sweetclaude.yaml`) for phase work.
+- **Vocabulary:** domain terms come from [GLOSSARY.md](GLOSSARY.md); hard-to-reverse decisions are recorded in `docs/adr/`.
+- **Library docs:** looked up with context7 before writing code against a library.
+- **Secrets:** API keys live only in `.env` and were never pasted into a chat. The eval account's password was generated straight into `.env` and never printed.
+- **Commits:** commit messages and PR descriptions carry no AI attribution.
+
+Skills used during the work:
+
+| Skill | Used for |
+|---|---|
+| `find-skills` | Finding a UI-design skill. Matt Pocock's skills have none for visual design, so `frontend-design` (Anthropic) was chosen |
+| `frontend-design` | The UI redesign: palette, type, layout, and copy rules that avoid generic AI-looking design |
+| `exploratory-testing` | Session-based exploratory testing of the API (five charters, session log) |
+| `break-ui` | Worst-case data through the UI (long, Urdu, emoji and URL titles; 60+ chats; 2,000/2,001-character questions; tables) |
+| `mobile-testing` | Its phone-risk list (offline, reload mid-answer, mic permission, small screens), applied to the web app |
+| `claude-api` | Reference only; the service uses OpenAI models, not the Anthropic API |
+
+## Example prompts
+
+Prompts as typed by the student (spelling kept), with what the assistant did:
+
+| Prompt | What happened |
+|---|---|
+| "Check whats left and how can the architecture be improved more. The project document and grading criteria is in there. Compare it according to that." | Gap analysis of the repo against the brief and rubric |
+| "remove the Nvidia one and what else is left" | Removed the NVIDIA provider; OpenAI became the only hosted provider |
+| "Yes, start the eval" | First full evaluation run, and the threshold tuning on the dev split |
+| "Approve the golden set … Label 30 answers … Make the repo public and merge into main" | Golden set reviewed against the sources (marked `claude-assisted-review`), eval rerun, PR merged, repo made public. The assistant declined to fill in the 30 human labels: that would have been the AI judging itself |
+| "don't add signup as the first page, the user should be able to send messages and chat and do everything without sign up too … make the UI design better and no ai slop" | Guest sessions (backend `POST /auth/guest` plus a Next.js proxy) and the redesign |
+| "use these on my rag project too and identify edge cases" (with the three testing skills) | Exploratory, worst-case and phone-risk sessions; 19 bugs found, recorded in [docs/qa/edge-case-report-2026-11-29.md](docs/qa/edge-case-report-2026-11-29.md) |
+| "Fix 1 and 2", "Fix medium bugs", "Fix low bugs" | All 19 fixed, with tests, each checked in the running app |
+| "answer should be in the language asked. If i switch the chat and the llm is generating response it stops" | Three more bugs found and fixed (#20–22 in the edge-case report) |
+| "what else is left due to which my marks could be deducted" | Rubric check, then this file, the Swagger screenshots, the eval rerun with RAGAS, and the merge |
+
+## How AI output was checked
+
+- **Tests:** every change ran the full suites: backend pytest (over 1,000 tests), ruff and mypy; frontend typecheck and `node --test`.
+- **Live checks:** fixes were checked in the running app, not only by tests. This caught real problems the tests missed:
+  - a React Strict Mode bug that stopped the "still answering" polling;
+  - a stale dev-server cache that served a broken build;
+  - a follow-up rewrite that changed the user's question.
+- **Evaluation:** a golden set of 48 items, a calibrated LLM judge, RAGAS, and a configuration comparison. See [EVAL.md](EVAL.md).
+- **Honesty markers:** AI-reviewed golden items are marked `reviewed_by: claude-assisted-review-…` until the student reviews them. Judge calibration uses human labels only.
+
+## Chat history
+
+The full assistant transcripts are the chat history the brief asks for. To add them:
+
+1. Export each Claude Code session as text or Markdown (in Claude Code, `/export` in a session, or the session's export option in the desktop app).
+2. Read each export and remove anything private before committing: tokens, `.env` values, personal email addresses.
+3. Save them as `docs/ai-usage/session-<date>.md` and list them below.
+
+Three Claude Code sessions exist for this project, last active on 26, 27 and 29 Nov 2026. Fill in what each covered when you export it.
+
+| Session (last active) | Covers | File |
+|---|---|---|
+| 26 Nov 2026 | _to fill in_ | _to add_ |
+| 27 Nov 2026 | _to fill in_ | _to add_ |
+| 29 Nov 2026 | Eval runs and merge, guest access, redesign, edge-case testing and fixes, this file | _to add_ |

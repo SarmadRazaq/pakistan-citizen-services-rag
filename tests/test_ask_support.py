@@ -29,7 +29,14 @@ from app.protocols import (
     RetrievalResult,
     ScoredPoint,
 )
-from tests.fakes import FakeEmbedder, FakeLLM, FakeReranker, InMemoryVectorStore, make_payload
+from tests.fakes import (
+    FakeEmbedder,
+    FakeLLM,
+    FakeReranker,
+    FakeStreamingLLM,
+    InMemoryVectorStore,
+    make_payload,
+)
 
 TODAY = date(2026, 11, 22)
 
@@ -148,6 +155,8 @@ async def make_world(
     hosted: Sequence[Any] = (),
     local: Sequence[Any] = (),
     referrals: Sequence[Referral] = (),
+    streaming: bool = False,
+    chunk_size: int = 7,
     **settings_overrides: Any,
 ) -> World:
     settings = make_settings(**settings_overrides)
@@ -156,7 +165,11 @@ async def make_world(
     _OPEN_DATABASES.append(db)
     store = InMemoryVectorStore()
     retriever = StoreRetriever(store)
-    hosted_llm = FakeLLM(replies=list(hosted))
+    hosted_llm: FakeLLM = (
+        FakeStreamingLLM(replies=list(hosted), chunk_size=chunk_size)
+        if streaming
+        else FakeLLM(replies=list(hosted))
+    )
     local_llm = FakeLLM(replies=list(local), endpoint="ollama", model="fake-local")
     service = RagAskService(
         settings, db, retriever, hosted_llm, local_llm, referrals=referrals, clock=lambda: TODAY

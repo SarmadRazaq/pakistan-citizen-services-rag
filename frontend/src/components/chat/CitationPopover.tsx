@@ -68,10 +68,12 @@ export function CitationPopover({
   }, [anchor, onClose]);
 
   const urduQuote = isArabicScript(citation.quote);
-  const where = [
-    citation.page != null ? `page ${citation.page}` : null,
-    citation.section ? citation.section : null,
+  const meta = [
+    citation.agency,
+    citation.jurisdiction ? JURISDICTION_LABEL[citation.jurisdiction] : null,
+    citation.effective_date ? formatDate(citation.effective_date) : null,
   ].filter(Boolean);
+  const where = [citation.page != null ? `page ${citation.page}` : null, citation.section].filter(Boolean);
 
   return (
     <div
@@ -81,55 +83,45 @@ export function CitationPopover({
       tabIndex={-1}
       dir="ltr"
       style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, width: Math.min(WIDTH, typeof window === "undefined" ? WIDTH : window.innerWidth - 16) }}
-      className="fixed z-40 rounded-lg border border-border bg-surface p-3 text-sm text-fg shadow-xl"
+      className="anim-pop fixed z-50 rounded-xl border border-border bg-surface p-3 text-fg shadow-pop"
     >
       <div className="flex items-start justify-between gap-2">
-        <p className="font-semibold">
-          <span className="me-1 rounded bg-accent px-1.5 py-px text-xs text-accent-fg">{citation.marker}</span>
+        <p className="font-medium">
+          <span className="me-2 rounded-sm bg-accent-tint px-1 text-sm text-accent">{citation.marker}</span>
           <span className="break-all">{citation.file_name}</span>
         </p>
-        <button type="button" onClick={onClose} aria-label="Close source" className="rounded px-1 text-muted hover:text-fg">
-          ✕
+        <button type="button" onClick={onClose} aria-label="Close source" className="min-h-11 shrink-0 px-1 text-muted underline underline-offset-4 hover:text-fg">
+          Close
         </button>
       </div>
-      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs">
-        <dt className="text-muted">Source</dt>
-        <dd>
-          <ScopeBadge scope={citation.scope} />
-        </dd>
-        <dt className="text-muted">Agency</dt>
-        <dd>{citation.agency ?? "—"}</dd>
-        <dt className="text-muted">Province</dt>
-        <dd>{citation.jurisdiction ? JURISDICTION_LABEL[citation.jurisdiction] : "—"}</dd>
-        <dt className="text-muted">Date</dt>
-        <dd>{formatDate(citation.effective_date)}</dd>
-        <dt className="text-muted">Location</dt>
-        <dd>{where.length ? where.join(" · ") : "—"}</dd>
-      </dl>
+      <p className="mt-1 flex flex-wrap items-center gap-x-2 text-sm text-muted">
+        <ScopeBadge scope={citation.scope} />
+        <span>{[...meta, ...where].join(", ") || "No further details"}</span>
+      </p>
       <blockquote
         dir="auto"
         lang={urduQuote ? "ur" : undefined}
-        className="mt-2 border-s-4 border-accent bg-surface-2 px-3 py-1.5 text-fg"
+        className="mt-2 border-s-[3px] border-accent bg-accent-tint px-3 py-1.5 text-fg"
       >
         <mark>{citation.quote}</mark>
       </blockquote>
-      <div className="mt-3 flex flex-wrap items-center gap-2">
+      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
         <Button
           onClick={() => {
             onShowChunk(citation.chunk_id);
             onClose();
           }}
         >
-          Show in chunks panel
+          See in sources
         </Button>
         {citation.source_url && (
           <a
             href={citation.source_url}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-sm font-medium text-accent underline underline-offset-2"
+            className="text-accent underline underline-offset-4"
           >
-            Official source<span className="sr-only"> (opens in a new tab)</span> ↗
+            Open the official source<span className="sr-only"> (opens in a new tab)</span>
           </a>
         )}
       </div>

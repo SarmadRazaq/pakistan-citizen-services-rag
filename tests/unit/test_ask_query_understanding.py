@@ -6,9 +6,11 @@ import pytest
 
 from app.core.errors import AppError, ErrorCode
 from app.generation.query_understanding import (
+    add_official_terms,
     canonical_agency,
     detect_jurisdictions,
     detect_language,
+    is_unsupported_language,
     understand,
 )
 from app.guardrails.advice import is_advice_request
@@ -118,3 +120,113 @@ async def test_understand_degrades_on_any_failure(reply: object) -> None:
 async def test_understand_without_llm() -> None:
     q = await understand("NADRA CNIC renewal fee?", None)
     assert q.variants == ("NADRA CNIC renewal fee?",) and q.agencies == ("NADRA",)
+
+
+@pytest.mark.parametrize(
+    ("english", "question", "expected"),
+    [
+        (
+            "What is the fee for renewing the identity card?",
+            "شناختی کارڈ کی تجدید کی فیس کتنی ہے؟",
+            "What is the fee for renewing the identity card? (CNIC)",
+        ),
+        (
+            "What is the fee for a new identity card?",
+            "shanakhti card ki fee kitni hai?",
+            "What is the fee for a new identity card? (CNIC)",
+        ),
+        ("CNIC renewal fee", "شناختی کارڈ کی فیس", "CNIC renewal fee"),
+        (
+            "What is the urgent passport fee?",
+            "Urgent passport ki fee kitni hai?",
+            "What is the urgent passport fee?",
+        ),
+        (
+            "How do I register my child?",
+            "ب فارم کیسے بنتا ہے؟",
+            "How do I register my child? (CRC (B-Form))",
+        ),
+        (
+            "How do I register my child?",
+            "bache ka b form kaise banta hai?",
+            "How do I register my child? (CRC (B-Form))",
+        ),
+        ("How do I file a report?", "How do I file an FIR?", "How do I file a report? (FIR)"),
+        ("Then what is the fee?", "fir fee kitni hai?", "Then what is the fee?"),  # Roman Urdu "fir" = then
+        (
+            "How do I file my return?",
+            "گوشوارہ کیسے جمع کروں؟",
+            "How do I file my return? (income tax return)",
+        ),
+        (None, "شناختی کارڈ", None),
+    ],
+)
+def test_add_official_terms(english: str | None, question: str, expected: str | None) -> None:
+    assert add_official_terms(english, question) == expected
+
+
+async def test_understand_adds_the_official_term_to_the_english_variant() -> None:
+    question = "شناختی کارڈ کی تجدید کی فیس کتنی ہے؟"
+    llm = FakeLLM(replies=[helper_reply(english_query="What is the fee for renewing the identity card?")])
+    q = await understand(question, llm)
+    assert q.helper_ok
+    assert q.english_query == "What is the fee for renewing the identity card? (CNIC)"
+    assert any("CNIC" in v for v in q.variants)
+    assert q.variants[0] == question
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "كيف أحصل على جواز السفر في المملكة؟",  # Arabic: ي ك, أ
+        "ما هي رسوم الجواز المستعجل؟",
+        "كم تبلغ رسوم بطاقة الهوية الوطنية في المدينة المنورة؟",  # ة
+        "पासपोर्ट की फीस कितनी है?",  # Hindi (Devanagari)
+        "मुझे शनाख्ती कार्ड कैसे मिलेगा",
+    ],
+)
+def test_arabic_and_hindi_are_flagged_unsupported_and_labelled_en(text: str) -> None:
+    assert is_unsupported_language(text) is True
+    assert detect_language(text) is EN
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ارجنٹ پاسپورٹ کی فیس کتنی ہے؟",
+        "شناختی کارڈ بنوانے کا طریقہ کیا ہے؟",
+        "میں اپنا ڈرائیونگ لائسنس کیسے رینیو کروں؟",
+        "كيا پاسپورٹ کی فیس بڑھ گئی ہے؟",  # copy-pasted Arabic ي/ك inside Urdu
+        "ڈومیسائل بنوانے کے لیے کون سے کاغذات چاہئیں؟",
+        "اس کی فیس کتنی ہے",  # no Urdu-only letter at all, Urdu ک and ی
+        "یہ كام كب تك ہو گا؟",  # ك mixed in
+        "نادرا آفس کب کھلتا ہے؟",
+    ],
+)
+def test_urdu_stays_urdu(text: str) -> None:
+    assert is_unsupported_language(text) is False
+    assert detect_language(text) is UR
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Urgent passport banwane ki fee kitni hai?",
+        "What is the passport fee?",
+        "CNIC renew karwane ka tareeqa",
+    ],
+)
+def test_latin_text_is_never_unsupported(text: str) -> None:
+    assert is_unsupported_language(text) is False
+
+
+def test_condense_rejection_rules() -> None:
+    from app.generation.query_understanding import condense_rejection
+
+    history = ["What is the passport fee in Punjab?"]
+    assert condense_rejection("شناختی کارڈ کی فیس کتنی ہے؟", "NICOP fee?", history) == "official_term"
+    assert condense_rejection("شناختی کارڈ کی فیس کتنی ہے؟", "What is the CNIC fee?", history) is None
+    assert condense_rejection("NADRA fee?", "What is the fee?", history) == "agency"
+    assert condense_rejection("and urgent?", "urgent passport fee in Karachi?", history) == "jurisdiction"
+    assert condense_rejection("and urgent?", "urgent passport fee in Lahore?", history) is None
+    assert condense_rejection("fee in Karachi?", "passport fee in Karachi?", history) is None

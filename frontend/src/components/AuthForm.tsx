@@ -58,27 +58,40 @@ export function AuthForm({ mode }: { mode: Mode }) {
   };
 
   const input =
-    "w-full rounded-md border border-border bg-bg px-3 py-2 text-fg aria-[invalid=true]:border-bad";
+    "min-h-11 w-full rounded-md border border-control bg-surface px-3 py-2 text-fg aria-[invalid=true]:border-bad";
 
   return (
     <div className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4 py-10">
-      <h1 className="text-2xl font-semibold">{mode === "login" ? "Sign in" : "Create an account"}</h1>
-      <p className="mt-1 text-sm text-muted">
-        Citizen Services Helpdesk: cited answers from official Pakistani sources.
+      <p className="font-bold">
+        Citizen Services Helpdesk{" "}
+        <span lang="ur" className="font-normal text-muted" style={{ lineHeight: 1.7 }}>
+          شہری خدمات
+        </span>
+      </p>
+      <h1 className="mt-4 text-2xl font-bold">{mode === "login" ? "Sign in" : "Create an account"}</h1>
+      <p className="mt-2 text-muted">
+        {mode === "login"
+          ? "Signing in is optional. You can ask questions without an account. Sign in to keep the documents you upload available on every device."
+          : "An account is optional. Create an account to keep the documents you upload available on every device."}
+      </p>
+      <p className="mt-3">
+        <Link href="/" className="text-accent underline underline-offset-4">
+          Continue without an account
+        </Link>
       </p>
       {USE_MOCKS && (
-        <p className="mt-3 rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-sm">
+        <p className="mt-3 border-s-[3px] border-warn bg-warn/10 px-3 py-2">
           Mock mode: any email and password signs in. Use <code>wrong-password</code> to see a 401, or sign up with{" "}
           <code>taken@example.com</code> to see a 409.
         </p>
       )}
 
-      <form onSubmit={submit} noValidate className="mt-6 flex flex-col gap-4 rounded-xl border border-border bg-surface p-5">
+      <form onSubmit={submit} noValidate className="mt-6 flex flex-col gap-4 border-t border-border pt-6">
         <div aria-live="assertive">{banner && <ProblemAlert error={banner} />}</div>
 
         {mode === "signup" && (
           <div className="flex flex-col gap-1">
-            <label htmlFor={ids.name} className="text-sm font-medium">
+            <label htmlFor={ids.name} className="font-bold">
               Display name <span className="font-normal text-muted">(optional)</span>
             </label>
             <input
@@ -93,7 +106,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
               className={input}
             />
             {nameError && (
-              <p id={`${ids.name}-err`} className="text-sm text-bad">
+              <p id={`${ids.name}-err`} className="text-bad">
                 {nameError}
               </p>
             )}
@@ -101,7 +114,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
         )}
 
         <div className="flex flex-col gap-1">
-          <label htmlFor={ids.email} className="text-sm font-medium">
+          <label htmlFor={ids.email} className="font-bold">
             Email
           </label>
           <input
@@ -116,14 +129,14 @@ export function AuthForm({ mode }: { mode: Mode }) {
             className={input}
           />
           {emailError && (
-            <p id={`${ids.email}-err`} className="text-sm text-bad">
+            <p id={`${ids.email}-err`} className="text-bad">
               {emailError}
             </p>
           )}
         </div>
 
         <div className="flex flex-col gap-1">
-          <label htmlFor={ids.password} className="text-sm font-medium">
+          <label htmlFor={ids.password} className="font-bold">
             Password
           </label>
           <input
@@ -140,12 +153,12 @@ export function AuthForm({ mode }: { mode: Mode }) {
             className={input}
           />
           {mode === "signup" && (
-            <p id={ids.hint} className="text-xs text-muted">
-              At least 10 characters.
+            <p id={ids.hint} className="text-sm text-muted">
+              Use at least 10 characters.
             </p>
           )}
           {passwordError && (
-            <p id={`${ids.password}-err`} className="text-sm text-bad">
+            <p id={`${ids.password}-err`} className="text-bad">
               {passwordError}
             </p>
           )}
@@ -156,18 +169,18 @@ export function AuthForm({ mode }: { mode: Mode }) {
         </Button>
       </form>
 
-      <p className="mt-4 text-center text-sm text-muted">
+      <p className="mt-6 text-muted">
         {mode === "login" ? (
           <>
-            No account?{" "}
-            <Link href="/signup" className="font-medium text-accent underline underline-offset-2">
-              Create one
+            New here?{" "}
+            <Link href="/signup" className="text-accent underline underline-offset-4">
+              Create an account
             </Link>
           </>
         ) : (
           <>
-            Already registered?{" "}
-            <Link href="/login" className="font-medium text-accent underline underline-offset-2">
+            Already have an account?{" "}
+            <Link href="/login" className="text-accent underline underline-offset-4">
               Sign in
             </Link>
           </>

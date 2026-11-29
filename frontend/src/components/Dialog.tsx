@@ -45,8 +45,8 @@ export function Dialog({
         if (e.target === ref.current) onClose();
       }}
       className={cx(
-        "m-auto w-[min(32rem,calc(100vw-2rem))] rounded-xl border border-border bg-surface p-0 text-fg shadow-2xl",
-        className,
+        "anim-pop m-auto max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl border border-border bg-surface p-0 text-fg shadow-pop",
+        className ?? "w-[min(32rem,calc(100vw-2rem))]",
       )}
     >
       {open && (

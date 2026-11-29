@@ -6,6 +6,8 @@
 | POST /documents, PUT /documents/{id}    | `RATE_LIMIT_UPLOAD` | `user_id` from the JWT, else client IP |
 | POST /auth/login                        | `RATE_LIMIT_LOGIN`  | client IP **and** the submitted email  |
 | POST /auth/signup                       | `RATE_LIMIT_LOGIN`  | client IP                              |
+| POST /auth/guest                        | `RATE_LIMIT_GUEST`  | client IP                              |
+| POST /audio/transcribe, /audio/speech   | `RATE_LIMIT_AUDIO`  | `user_id` from the JWT, else client IP |
 
 A limited request gets **429** `rate_limited` as problem+json with `Retry-After`.
 
@@ -76,10 +78,12 @@ def _email_from_form(scope: Scope, body: bytes | None) -> str | None:
 
 def build_rules(settings: Settings) -> list[RateLimitRule]:
     prefix = re.escape(settings.api_prefix.rstrip("/"))
-    ask, upload, login = (
+    ask, upload, login, guest, audio = (
         parse(settings.rate_limit_ask),
         parse(settings.rate_limit_upload),
         parse(settings.rate_limit_login),
+        parse(settings.rate_limit_guest),
+        parse(settings.rate_limit_audio),
     )
     post, put = frozenset({"POST"}), frozenset({"PUT"})
     return [
@@ -90,6 +94,10 @@ def build_rules(settings: Settings) -> list[RateLimitRule]:
             "login", post, re.compile(rf"^{prefix}/auth/login/?$"), login, ("ip", "email"), needs_body=True
         ),
         RateLimitRule("signup", post, re.compile(rf"^{prefix}/auth/signup/?$"), login, ("ip",)),
+        RateLimitRule("guest", post, re.compile(rf"^{prefix}/auth/guest/?$"), guest, ("ip",)),
+        RateLimitRule(
+            "audio", post, re.compile(rf"^{prefix}/audio/(?:transcribe|speech)/?$"), audio, ("user_or_ip",)
+        ),
     ]
 
 

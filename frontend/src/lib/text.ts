@@ -104,3 +104,8 @@ export function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+/** Remove `[S1]` style citation markers (and the space before them), e.g. when copying an answer. */
+export function stripMarkers(answer: string): string {
+  return answer.replace(/[ \t]*\[S\d+(?:\s*[,;]\s*S\d+)*\]/g, "");
+}
