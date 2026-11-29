@@ -265,7 +265,7 @@ flowchart TD
   CC --> UN[understand<br/>one helper-LLM call:<br/>language, English and Urdu variants,<br/>sub-questions, agency, province,<br/>advice, off-topic, emergency]
   UN -- off-topic --> RF
   UN --> RT[retrieve<br/>embed variants, hybrid search each,<br/>RRF across variants, dedupe,<br/>rerank top 20, keep top 5 over tau_keep]
-  RT --> GT{relevance_gate<br/>best rerank score<br/>at least tau_refuse?}
+  RT --> GT{relevance_gate<br/>best rerank at least tau_refuse<br/>or best dense at least tau_refuse_dense?}
   GT -- no --> RF
   GT -- yes --> GE[generate<br/>sources wrapped as data,<br/>JSON answer with quotes]
   GE --> GO[guard_output<br/>parse JSON, verify every quote,<br/>leak, secret, language, advice checks]
@@ -285,8 +285,8 @@ re-raised by the service.
 | 1 | `guard_input` | Strip invisible and bidi characters, NFKC, check length (`max_question_chars` 2000), obfuscation ratio, injection and jailbreak patterns (English, Urdu, Roman Urdu, plus base64, rot13, leetspeak and homoglyph variants), and the classifier score when a classifier is configured. Sets the emergency flag from patterns. | 400 / 422 |
 | 2 | `corpus_check` | Counts servable Documents in Scope (and in `doc_ids` when given). | Refusal `no_documents` |
 | 3 | `understand` | One call to the helper model (`gpt-4.1-mini` in the evaluated setup) returns the question's Language, an English and an Urdu-script rewrite, up to 3 sub-questions, agencies, Jurisdictions, advice, off-topic, injection-suspect and emergency flags. Code detects the Language too, and the Answer language defaults to the question's. | Refusal `off_topic` |
-| 4 | `retrieve` | The retriever (section 4.6) embeds every query variant, runs hybrid search for each in parallel, fuses with RRF, dedupes, reranks the top `candidates_k` (20) and keeps up to `context_k` (5) with rerank score at least `tau_keep` (0.2), and always at least one. A detected agency or province filter that finds nothing is relaxed and the relaxation is recorded as a flag. | none |
-| 5 | `relevance_gate` | Refuses before calling the generator when there is no context or the best rerank score is below `tau_refuse` (0.2, tuned on the dev split). | Refusal `insufficient_context` |
+| 4 | `retrieve` | The retriever (section 4.6) embeds every query variant, runs hybrid search for each in parallel, fuses with RRF, dedupes, reranks the top `candidates_k` (20) and keeps up to `context_k` (5) with rerank score at least `tau_keep` (0.2), at most two per Document, and always at least one; then adds up to two chunks by dense similarity and the other half of any split table (section 4.6). A detected agency or province filter that finds nothing is relaxed and the relaxation is recorded as a flag. | none |
+| 5 | `relevance_gate` | Refuses before calling the generator when there is no context, or when the best rerank score is below `tau_refuse` (0.2) and the best dense similarity is below `tau_refuse_dense` (0.60). | Refusal `insufficient_context` |
 | 6 | `generate` | Builds the prompt (section 4.8) and calls the model chain. Private chunks follow `private_context_policy`. | 503 |
 | 7 | `guard_output` | Parses the JSON, verifies every Citation, checks for a prompt leak, secrets, wrong language and directive advice. Chooses a retry mode or a refusal. At most 3 generate calls per question: the first, one JSON repair, one regeneration. | back to `generate`, or Refusal `guardrail_output` |
 | 8 | `finalize` | Attaches the verified Citations and the Notices written by code. | Answer, Partial answer, Degraded answer |
@@ -653,7 +653,11 @@ cross-encoder, with a relevance gate before generation.
 | Reranker | `BAAI/bge-reranker-v2-m3` cross-encoder on the local GPU (`RERANKER_PROVIDER=local`), scores sigmoid-normalised to 0 to 1; each candidate's score is the max over the query variants, so cross-lingual and Roman Urdu questions are judged on the English rewrite too. Alternative by setting: `none` (the gate uses dense similarity) | `reranker.py` |
 | `context_k` (top-k used as context) | 5 (request `top_k` 1 to 10 overrides) | `config.py` |
 | `tau_keep` | 0.2: a chunk below this rerank score is not given to the model (at least one is always kept) | `config.py` |
-| `tau_refuse` | 0.2 (tuned on the dev split; was 0.3): if the best rerank score is below this, refuse without calling the generator | `config.py` |
+| `max_context_per_document` | 2: at most two rerank-selected chunks per Document while other candidates over `tau_keep` remain, so a contradiction question's second Document gets a seat (0 turns the cap off) | `config.py` |
+| Dense safety net (`dense_keep_k`, `tau_keep_dense`) | 2 and 0.60: up to two more chunks, the best by dense similarity among those not yet kept, if at least 0.60. Covers chunks the cross-encoder under-scores (Markdown tables, personal phrasing) | `retriever.py` |
+| Table siblings (`table_sibling_context`) | on: a kept table chunk brings in the adjacent chunk of the same table (same Document and section, `chunk_index` ±1) when it is among the candidates | `retriever.py` |
+| Table-aware rerank passage (`rerank_table_aware`) | on: the reranker reads a table as "heading path, then one `Header: value; …` line per row", up to 3,000 characters. The stored and displayed text is unchanged | `passages.py` |
+| `tau_refuse`, `tau_refuse_dense` | 0.2 and 0.60: refuse without calling the generator only when the best rerank score is below 0.2 **and** the best dense similarity is below 0.60 (both checked on the dev split, where they give no false refusals and refuse both unanswerable items) | `config.py` |
 | Filters always applied | Scope (owner filter), servable status, optional `doc_ids`, `agencies`, `jurisdictions` from the request or detected in the question | `retrieve` node |
 | Freshness | When two public Documents on the same subject are cited, the newest Effective date is "current". Decided by the prompt at answer time, not stored (ADR below) | `prompts.py` |
 
@@ -939,18 +943,18 @@ commas, validates it with pydantic, and does one repair call before giving up.
   paths, private-context policy.
 - [tests/unit/test_guard_output.py](tests/unit/test_guard_output.py) (22) and
   [tests/unit/test_guard_input.py](tests/unit/test_guard_input.py) (13).
-- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-29-all`, 33 approved test items), baseline):
+- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-29-fixes`, 33 approved test items), baseline):
   - answer-language accuracy 1.000;
-  - every unanswerable test item refused (refusal recall 1.0; refusal F1 0.625, limited by false refusals);
-  - citation validity 0.636; RAGAS faithfulness 0.951.
+  - every unanswerable test item refused (refusal recall 1.0; refusal F1 0.909, one false refusal);
+  - citation validity 0.667; RAGAS faithfulness 0.853 over 27 answered questions.
 - **The answer language is taken from the user's own words.** A follow-up is first condensed into a standalone
   question; the language used to be detected on that rewrite, so an Urdu question in a Roman Urdu chat was
   answered in Roman Urdu. The condensed rewrite, history and memories no longer change the language, and a
   rewrite that drops the card or agency the user named, or adds a province from a memory, is rejected
   (edge-case report #20, #21).
-- The run also found a gap the quote check does not cover. An answer can quote real text and still state a
-  number taken from a different cited Source (q_tx_002 said Rs 25,000, while the cited ATL page says Rs 1,000).
-  A per-sentence number check is the planned fix (EVAL.md "Failure analysis").
+- An earlier run reported q_tx_002 (Rs 25,000) as a wrong number taken from another Source. It was the golden
+  reference that was out of date: the Income Tax Ordinance as amended to 30 June 2026 says Rs 25,000, while the
+  FBR explainer page still says Rs 1,000. The golden set was corrected.
 
 ---
 
@@ -1108,7 +1112,7 @@ questions. That tuning set is **pending** (see EVAL.md, and section 12).
 
 | Check | What it catches | How | Result |
 |---|---|---|---|
-| Invented or uncited facts | a Citation whose quote is not in the chunk, a marker with no Citation | quote match at least 90 against the cited chunk (section 4.8) | regenerate once, drop invalid Citations, or Refusal |
+| Invented or uncited facts | a Citation whose quote is not in the chunk, a marker with no Citation | quote match at least 90 against the cited chunk (section 4.8) | drop each sentence left without a verified Citation (flag `answer_trimmed`), regenerate once naming the failed quotes, and refuse only when no supported sentence remains |
 | Citation to a chunk not retrieved | a source id that does not exist | `S{i}` maps to `context[i-1]`, unknown ids fail | dropped |
 | System prompt leak | the answer repeats the prompt | the canary token, and an 8-gram overlap with the system prompt | blocked, Refusal `guardrail_output`, security log line |
 | Secret leak | lines like `API_KEY=...`, `sk-` and other key-shaped tokens | regex redaction | redacted, flagged |
@@ -1464,8 +1468,10 @@ Stated plainly, so a reader does not have to find them.
 - **Corpus:** the Official corpus is not yet ingested, BISP is excluded, the DOCX and PPTX samples are derived or
   authored, not official.
 - **Referrals:** only 2 of 10 entries are verified, so most advice answers carry no contact.
-- **Supersession** relies on the model comparing dates (ADR 0001). It is untested against real superseded pairs
-  until the corpus is in.
+- **Supersession** relies on the model comparing dates (ADR 0001). The context now labels the older of two public
+  Documents with the same agency, province and Topic as superseded (tested on the Sindh consumer Act pair, SD-03
+  and SD-01), and the prompt explains the consolidated-statute notation `old words N[new words]`. A Document with
+  no Effective date is never labelled.
 
 **Scaling limits.**
 
