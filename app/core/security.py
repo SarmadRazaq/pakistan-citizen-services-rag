@@ -68,11 +68,16 @@ def _unauthorized(detail: str) -> AppError:
 
 
 def create_access_token(
-    settings: Settings, user_id: str, token_version: int, *, now: datetime | None = None
+    settings: Settings,
+    user_id: str,
+    token_version: int,
+    *,
+    now: datetime | None = None,
+    ttl: timedelta | None = None,
 ) -> tuple[str, int]:
-    """Return (token, expires_in_seconds)."""
+    """Return (token, expires_in_seconds). `ttl` overrides the default `jwt_ttl_min` (guest tokens)."""
     issued = now or datetime.now(UTC)
-    ttl = timedelta(minutes=settings.jwt_ttl_min)
+    ttl = ttl if ttl is not None else timedelta(minutes=settings.jwt_ttl_min)
     claims: dict[str, Any] = {
         "sub": user_id,
         "jti": uuid.uuid4().hex,

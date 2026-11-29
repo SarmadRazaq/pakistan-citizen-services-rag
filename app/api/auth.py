@@ -38,6 +38,16 @@ async def signup(body: SignupRequest, auth: AuthDep) -> UserOut:
 
 
 @router.post(
+    "/guest",
+    response_model=TokenResponse,
+    summary="Start a private guest session (no sign-up; token lives `GUEST_TOKEN_TTL_HOURS`)",
+    responses=problems(429),
+)
+async def guest(auth: AuthDep) -> TokenResponse:
+    return await auth.create_guest()
+
+
+@router.post(
     "/login",
     response_model=TokenResponse,
     summary="OAuth2 password form → access token (30 min)",

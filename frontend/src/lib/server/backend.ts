@@ -67,3 +67,26 @@ export async function readBody(res: Response): Promise<unknown> {
   }
   return text;
 }
+
+/**
+ * Ask the backend for a fresh guest account (POST /auth/guest). Returns null on any failure
+ * (backend down, rate limited, bad body): callers continue without a session and the usual API
+ * errors surface later.
+ */
+export async function mintGuest(requestId?: string): Promise<{ token: string; expiresIn: number } | null> {
+  try {
+    const res = await fetch(`${API_BASE_URL}${API_PREFIX}/auth/guest`, {
+      method: "POST",
+      headers: { accept: "application/json", ...(requestId ? { "x-request-id": requestId } : {}) },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { access_token?: unknown; expires_in?: unknown };
+    if (typeof body.access_token !== "string" || !body.access_token) return null;
+    const expiresIn = typeof body.expires_in === "number" ? body.expires_in : 7 * 24 * 3600;
+    return { token: body.access_token, expiresIn };
+  } catch {
+    return null;
+  }
+}

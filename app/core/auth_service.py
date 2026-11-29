@@ -8,6 +8,8 @@ touched through the caller's own `TenantContext`, so the ORM tenant filter still
 from __future__ import annotations
 
 import asyncio
+import secrets
+from datetime import timedelta
 
 import structlog
 from sqlalchemy import delete, func, select, update
@@ -25,7 +27,7 @@ from app.core.security import (
     verify_password,
 )
 from app.core.tenancy import Role, Scope, TenantContext
-from app.db.models import Document, Feedback, RequestLog, User
+from app.db.models import ChatMessage, Conversation, Document, Feedback, RequestLog, User, UserMemory
 from app.db.session import Database
 from app.protocols import DocumentService
 from app.schemas import QuotaUsage, SignupRequest, TokenResponse, UserOut
@@ -35,11 +37,18 @@ log = structlog.get_logger(__name__)
 # Reads nothing owned (empty readable set): used only for `users` table work.
 _AUTH_CTX = TenantContext(user_id="u_auth", role=Role.USER, readable_owner_ids=frozenset())
 INVALID_CREDENTIALS_DETAIL = "Incorrect email or password."
+# Guests are marked by a reserved email domain (the schema has no migrations, so a new column would
+# break existing databases). Signup refuses this domain, and login refuses it outright.
+GUEST_EMAIL_DOMAIN = "guest.example.org"
 DELETE_PAGE_SIZE = 100  # documents listed per page while deleting an account
 
 
 def normalize_email(email: str) -> str:
     return email.strip().lower()
+
+
+def is_guest_email(email: str) -> bool:
+    return email.rpartition("@")[2] == GUEST_EMAIL_DOMAIN
 
 
 def _user_out(user: User, quota: QuotaUsage | None = None) -> UserOut:
@@ -49,6 +58,7 @@ def _user_out(user: User, quota: QuotaUsage | None = None) -> UserOut:
         display_name=user.display_name,
         role=Role(user.role),
         created_at=user.created_at,
+        is_guest=is_guest_email(user.email),
         quota=quota,
     )
 
@@ -64,6 +74,8 @@ class AuthService:
     async def signup(self, request: SignupRequest) -> UserOut:
         """Create a `user` account. The role is never taken from the request (§5.8.1)."""
         email = normalize_email(str(request.email))
+        if is_guest_email(email):
+            raise AppError(ErrorCode.EMAIL_TAKEN, "This email domain is reserved. Use another email.")
         password_hash = await asyncio.to_thread(hash_password, request.password)
         async with self._db.session(_AUTH_CTX) as s:
             if await s.scalar(select(User.id).where(User.email == email)) is not None:
@@ -84,11 +96,39 @@ class AuthService:
         log.info("auth.signup", user_id=user.id)
         return _user_out(user)
 
+    async def create_guest(self) -> TokenResponse:
+        """A private, passwordless `user` account for a visitor who has not signed up (role never admin).
+
+        The stored hash is of a random secret that is thrown away, and `login` refuses guest emails.
+        """
+        guest_id = new_user_id()
+        password_hash = await asyncio.to_thread(hash_password, secrets.token_urlsafe(32))
+        user = User(
+            id=guest_id,
+            email=f"{guest_id}@{GUEST_EMAIL_DOMAIN}",
+            password_hash=password_hash,
+            display_name=None,
+            role=Role.USER.value,
+            token_version=0,
+        )
+        async with self._db.session(_AUTH_CTX) as s:
+            s.add(user)
+        token, expires_in = create_access_token(
+            self._settings,
+            user.id,
+            user.token_version,
+            ttl=timedelta(hours=self._settings.guest_token_ttl_hours),
+        )
+        log.info("auth.guest", user_id=user.id)
+        return TokenResponse(access_token=token, expires_in=expires_in)
+
     async def login(self, email: str, password: str) -> TokenResponse:
         """Same 401 (detail and argon2 work) whether the email is unknown or the password is wrong."""
         normalized = normalize_email(email)
         async with self._db.session(_AUTH_CTX) as s:
             user = await s.scalar(select(User).where(User.email == normalized))
+        if user is not None and is_guest_email(user.email):
+            user = None  # a guest has no password: same 401 and same argon2 work as an unknown email
         valid, new_hash = await asyncio.to_thread(
             verify_password, password, user.password_hash if user else None
         )
@@ -197,6 +237,9 @@ class AuthService:
             )
 
         async with self._db.session(mine) as s:
+            await s.execute(delete(ChatMessage).where(ChatMessage.user_id == ctx.user_id))
+            await s.execute(delete(Conversation).where(Conversation.user_id == ctx.user_id))
+            await s.execute(delete(UserMemory).where(UserMemory.user_id == ctx.user_id))
             await s.execute(delete(Feedback).where(Feedback.user_id == ctx.user_id))
             await s.execute(delete(RequestLog).where(RequestLog.user_id == ctx.user_id))
             await s.execute(delete(Document).where(Document.user_id == ctx.user_id))

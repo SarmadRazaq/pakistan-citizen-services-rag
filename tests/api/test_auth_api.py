@@ -15,13 +15,13 @@ from fastapi import FastAPI
 from sqlalchemy import select, update
 
 from app.config import Settings
-from app.core.auth_service import AuthService
+from app.core.auth_service import GUEST_EMAIL_DOMAIN, AuthService
 from app.core.errors import AppError, ErrorCode
 from app.core.health import HealthService
 from app.core.ratelimit import install_rate_limits
 from app.core.security import create_access_token, decode_access_token, hash_password, verify_password
 from app.core.tenancy import PUBLIC_OWNER_ID, Role, TenantContext, system_context
-from app.db.models import Document, User
+from app.db.models import Document, Feedback, User
 from app.db.session import Database
 from app.main import create_app
 from app.protocols import DocumentService, UploadedFile
@@ -560,3 +560,103 @@ async def test_install_rate_limits_after_start_is_refused(world: World, client: 
     await client.get("/health/live")
     with pytest.raises(RuntimeError):
         install_rate_limits(world.app, world.settings)
+
+
+# ---------------------------------------------------------------- guest sessions
+
+
+async def _guest(client: httpx.AsyncClient) -> tuple[str, dict[str, Any]]:
+    r = await client.post("/api/v1/auth/guest")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    me = await client.get("/api/v1/auth/me", headers=bearer(body["access_token"]))
+    assert me.status_code == 200, me.text
+    return str(body["access_token"]), me.json()
+
+
+async def test_guest_gets_a_working_long_lived_token(world: World, client: httpx.AsyncClient) -> None:
+    r = await client.post("/api/v1/auth/guest")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["token_type"] == "bearer"
+    assert body["expires_in"] == world.settings.guest_token_ttl_hours * 3600
+    claims = decode_access_token(world.settings, body["access_token"])
+    assert claims.exp - claims.iat == body["expires_in"]
+    me = await client.get("/api/v1/auth/me", headers=bearer(body["access_token"]))
+    assert me.status_code == 200
+
+
+async def test_me_marks_guests_and_not_signed_up_users(client: httpx.AsyncClient) -> None:
+    _, me = await _guest(client)
+    assert me["is_guest"] is True
+    assert me["role"] == "user"
+    assert me["email"].endswith("@" + GUEST_EMAIL_DOMAIN)
+    assert me["quota"]["documents"] == 0
+    await signup(client)
+    real = await client.get("/api/v1/auth/me", headers=bearer(await login(client)))
+    assert real.json()["is_guest"] is False
+
+
+async def test_a_guest_cannot_log_in_and_the_domain_cannot_be_signed_up(
+    client: httpx.AsyncClient,
+) -> None:
+    _, me = await _guest(client)
+    for password in (PASSWORD, "x" * 20):
+        r = await client.post("/api/v1/auth/login", data={"username": me["email"], "password": password})
+        assert r.status_code == 401
+    r = await signup(client, f"someone@{GUEST_EMAIL_DOMAIN}")
+    assert r.status_code == 409
+
+
+async def test_guests_are_private_and_never_admin(world: World, client: httpx.AsyncClient) -> None:
+    token_a, me_a = await _guest(client)
+    token_b, me_b = await _guest(client)
+    assert me_a["id"] != me_b["id"]
+    async with world.db.session(system_context("test seed")) as s:
+        s.add_all([_doc("d_a", me_a["id"]), _doc("d_b", me_b["id"])])
+        s.add(Feedback(id="f_a", user_id=me_a["id"], request_id="r_a", rating="up"))
+    world.app.state.documents = FakeDocumentService(
+        {"d_a": me_a["id"], "d_b": me_b["id"], "d_pub": PUBLIC_OWNER_ID}
+    )
+
+    listed = await client.get("/api/v1/documents", headers=bearer(token_b))
+    assert listed.status_code == 200
+    assert "d_a" not in {d["id"] for d in listed.json()["items"]}
+    assert (await client.get("/api/v1/auth/me", headers=bearer(token_b))).json()["quota"]["documents"] == 1
+
+    ctx_b = await world.auth.resolve(token_b)
+    async with world.db.session(ctx_b) as s:
+        assert (await s.scalars(select(Feedback.id))).all() == []
+        assert (await s.scalars(select(Document.id).where(Document.user_id == me_a["id"]))).all() == []
+    ctx_a = await world.auth.resolve(token_a)
+    async with world.db.session(ctx_a) as s:
+        assert (await s.scalars(select(Feedback.id))).all() == ["f_a"]
+    assert ctx_a.role is Role.USER and not ctx_a.is_admin
+
+
+async def test_a_guest_can_delete_their_account(world: World, client: httpx.AsyncClient) -> None:
+    token, me = await _guest(client)
+    r = await client.delete("/api/v1/auth/me", headers=bearer(token))
+    assert r.status_code == 204, r.text
+    assert (await client.get("/api/v1/auth/me", headers=bearer(token))).status_code == 401
+    async with world.db.session(system_context("test")) as s:
+        assert await s.get(User, me["id"]) is None
+
+
+async def test_guest_creation_is_limited_per_ip(make_world: Callable[..., Any]) -> None:
+    world: World = await make_world(rate_limit_guest="2/hour")
+    async with world.client("10.0.0.7") as c:
+        assert [(await c.post("/api/v1/auth/guest")).status_code for _ in range(2)] == [200, 200]
+        r = await c.post("/api/v1/auth/guest")
+    assert r.status_code == 429
+    assert r.json()["code"] == "rate_limited"
+    async with world.client("10.0.0.8") as c:
+        assert (await c.post("/api/v1/auth/guest")).status_code == 200
+    await world.db.dispose()
+
+
+def test_default_guest_settings() -> None:
+    s = auth_settings()
+    assert (s.guest_token_ttl_hours, s.rate_limit_guest) == (168, "20/hour")
+    token, expires = create_access_token(s, "u_x", 0, ttl=timedelta(hours=1))
+    assert expires == 3600 and decode_access_token(s, token).exp - decode_access_token(s, token).iat == 3600
