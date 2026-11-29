@@ -110,7 +110,7 @@ export function ChatView() {
   // "Ask about this document" link from the Documents page: /?doc=<id>. Only the id is read from
   // the URL; the name shown comes from the server. The param is removed so a refresh does not re-pin.
   useEffect(() => {
-    if (!params.get("doc")) return;
+    if (!params.has("doc")) return; // presence, not value: an empty ?doc= is removed too
     const rest = new URLSearchParams(params.toString());
     rest.delete("doc");
     router.replace(rest.size ? `/?${rest}` : "/");
@@ -122,8 +122,22 @@ export function ChatView() {
     pinnedFor.current = linkedDoc;
     api
       .getDocument(linkedDoc)
-      .then((d) => setOptions((o) => ({ ...o, document: { id: d.id, name: d.file_name } })))
-      .catch(() => toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted. Ask without it, or pick another document." }));
+      .then((d) => {
+        // Only a READY Document can be searched; the same rule as the Document picker.
+        if (d.status !== "READY") {
+          toast({ tone: "warn", title: "Document not ready", detail: `${d.file_name} is still being read or failed to load. Ask without it, or pick another document.` });
+          return;
+        }
+        setOptions((o) => ({ ...o, document: { id: d.id, name: d.file_name } }));
+      })
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 404) {
+          toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted. Ask without it, or pick another document." });
+        } else {
+          const detail = err instanceof ApiError ? err.detail || err.title : "Try the link again.";
+          toast({ tone: "warn", title: "Could not load the document", detail });
+        }
+      });
   }, [linkedDoc, toast]);
 
   const [useMemory] = useMemorySetting();
