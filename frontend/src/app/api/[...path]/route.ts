@@ -17,13 +17,15 @@ import {
   problemResponse,
   readBody,
   requestIdFrom,
+  clientAddressHeaders,
   sessionCookieOptions,
 } from "@/lib/server/backend";
 
 export const dynamic = "force-dynamic";
 
 const ALLOWED_ROOTS = new Set(["auth", "documents", "ask", "search", "feedback", "metrics", "health", "conversations", "memories", "audio", "evals"]);
-const FORWARD_REQUEST_HEADERS = ["accept", "accept-language", "content-type", "if-match", "if-none-match"];
+// x-forwarded-for: the visitor's address from the reverse proxy, so the API's per-IP limits see the visitor.
+const FORWARD_REQUEST_HEADERS = ["accept", "accept-language", "content-type", "if-match", "if-none-match", "x-forwarded-for"];
 const FORWARD_RESPONSE_HEADERS = ["content-type", "location", "retry-after", "etag", "x-request-id"];
 const UPSTREAM_TIMEOUT_MS = Number(process.env.API_TIMEOUT_MS ?? 120_000);
 
@@ -71,7 +73,7 @@ async function forward(req: Request, ctx: Ctx): Promise<Response> {
   const sentToken = Boolean(token);
   // No session yet: this browser becomes a guest (its own private account) on its first API call.
   if (!token && !needsNoSession(path)) {
-    const guest = await mintGuest(requestId);
+    const guest = await mintGuest(requestId, clientAddressHeaders(req));
     if (guest) {
       token = guest.token;
       jar.set(SESSION_COOKIE, guest.token, sessionCookieOptions(guest.expiresIn));
@@ -103,7 +105,7 @@ async function forward(req: Request, ctx: Ctx): Promise<Response> {
     // An expired or revoked token: start a fresh guest session and retry once. If the backend
     // cannot mint one (or it is a signed-in user's request to a no-session route), drop the cookie.
     if (upstream.status === 401 && token) {
-      const guest = needsNoSession(path) ? null : await mintGuest(requestId);
+      const guest = needsNoSession(path) ? null : await mintGuest(requestId, clientAddressHeaders(req));
       if (guest) {
         jar.set(SESSION_COOKIE, guest.token, sessionCookieOptions(guest.expiresIn));
         await upstream.body?.cancel();

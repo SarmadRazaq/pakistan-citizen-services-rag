@@ -69,15 +69,29 @@ export async function readBody(res: Response): Promise<unknown> {
 }
 
 /**
+ * The visitor's address as the reverse proxy (Caddy) reported it in `X-Forwarded-For`, passed on to the
+ * API. Without it every request reaches the API from this server's address, and the per-IP rate limits
+ * (guest sessions, login, signup) would count all visitors as one client. The API trusts the header only
+ * from the addresses in `FORWARDED_ALLOW_IPS` (docs/DEPLOY.md).
+ */
+export function clientAddressHeaders(req: { headers: Headers }): Record<string, string> {
+  const forwardedFor = req.headers.get("x-forwarded-for");
+  return forwardedFor ? { "x-forwarded-for": forwardedFor } : {};
+}
+
+/**
  * Ask the backend for a fresh guest account (POST /auth/guest). Returns null on any failure
  * (backend down, rate limited, bad body): callers continue without a session and the usual API
  * errors surface later.
  */
-export async function mintGuest(requestId?: string): Promise<{ token: string; expiresIn: number } | null> {
+export async function mintGuest(
+  requestId?: string,
+  clientHeaders: Record<string, string> = {},
+): Promise<{ token: string; expiresIn: number } | null> {
   try {
     const res = await fetch(`${API_BASE_URL}${API_PREFIX}/auth/guest`, {
       method: "POST",
-      headers: { accept: "application/json", ...(requestId ? { "x-request-id": requestId } : {}) },
+      headers: { accept: "application/json", ...clientHeaders, ...(requestId ? { "x-request-id": requestId } : {}) },
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
     });
