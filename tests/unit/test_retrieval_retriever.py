@@ -277,7 +277,7 @@ async def test_context_selection_respects_tau_keep_and_context_k(
     await _add(store, admin, PUBLIC, "d", texts)
     ctx = TenantContext.for_user("u_x", Role.USER)
     reranker = FixedReranker({"chunk one": 0.9, "chunk two": 0.1, "chunk three": 0.5, "chunk four": 0.3})
-    s = settings.model_copy(update={"tau_keep": 0.25})
+    s = settings.model_copy(update={"tau_keep": 0.25, "dense_keep_k": 0})  # rerank-only cut
     result = await HybridRetriever(s, FakeEmbedder(), store, reranker).retrieve(
         ctx, RetrievalQuery(variants=("chunk",), context_k=2)
     )
@@ -295,7 +295,8 @@ async def test_context_has_at_least_one_chunk_below_tau_keep(
     await _add(store, admin, PUBLIC, "d", ["low one", "low two"])
     ctx = TenantContext.for_user("u_x", Role.USER)
     reranker = FixedReranker({"low one": 0.05, "low two": 0.1})
-    result = await HybridRetriever(settings, FakeEmbedder(), store, reranker).retrieve(
+    s = settings.model_copy(update={"dense_keep_k": 0})  # rerank-only cut
+    result = await HybridRetriever(s, FakeEmbedder(), store, reranker).retrieve(
         ctx, RetrievalQuery(variants=("low",))
     )
     assert len(result.context) == 1

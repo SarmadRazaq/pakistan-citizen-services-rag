@@ -4898,6 +4898,18 @@
             "type": "number",
             "title": "Threshold"
           },
+          "threshold_dense": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Threshold Dense",
+            "description": "Dense-similarity refusal threshold; refusal needs both signals weak."
+          },
           "chunks": {
             "items": {
               "$ref": "#/components/schemas/RetrievedChunk"
@@ -5070,6 +5082,23 @@
             "type": "boolean",
             "title": "Used In Context",
             "default": false
+          },
+          "kept_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "rerank",
+                  "dense",
+                  "table_sibling"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kept By",
+            "description": "Why a context chunk was included (null when not in the context)."
           },
           "cited": {
             "type": "boolean",

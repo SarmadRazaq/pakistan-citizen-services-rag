@@ -272,6 +272,7 @@ class Candidate:
     rank: int  # 1-based, after fusion + rerank
     rerank_score: float | None = None  # sigmoid of the cross-encoder logit, in [0, 1]
     used_in_context: bool = False
+    kept_by: Literal["rerank", "dense", "table_sibling"] | None = None  # why it is in the context
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +281,16 @@ class RetrievalResult:
     context: tuple[Candidate, ...]  # the subset passed to the LLM
     max_rerank: float | None
     latency_ms: dict[str, int] = field(default_factory=dict)
+    max_similarity: float | None = None  # best dense cosine among the candidates
+
+    def insufficient(self, tau_refuse: float, tau_refuse_dense: float) -> bool:
+        """The relevance gate: no context, or BOTH signals weak (rerank below `tau_refuse` and dense below
+        `tau_refuse_dense`). A strong dense match keeps the question alive when the reranker is unsure."""
+        if not self.context:
+            return True
+        rerank_weak = self.max_rerank is not None and self.max_rerank < tau_refuse
+        dense_weak = self.max_similarity is None or self.max_similarity < tau_refuse_dense
+        return rerank_weak and dense_weak
 
 
 @runtime_checkable

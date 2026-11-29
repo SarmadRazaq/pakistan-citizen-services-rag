@@ -203,6 +203,53 @@ def strip_markers(answer: str, markers: set[str]) -> str:
     return re.sub(r"[ \t]+([.,;:!?۔،])", r"\1", re.sub(r"[ \t]{2,}", " ", cleaned)).strip()
 
 
+_SENTENCE_END = re.compile(r"[.!?؟۔](?:\s*\[\s*S\d+(?:\s*[,;]\s*S\d+)*\s*\])*(?=\s|$)[ \t]*|\n+")
+_DIGIT = re.compile(r"\d")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Sentences and lines with their marker groups and trailing space; joined, they give `text` back."""
+    parts: list[str] = []
+    pos = 0
+    for match in _SENTENCE_END.finditer(text):
+        parts.append(text[pos : match.end()])
+        pos = match.end()
+    if pos < len(text):
+        parts.append(text[pos:])
+    return parts
+
+
+def trim_to_supported(answer: str, supported: set[str]) -> tuple[str, bool]:
+    """Keep only the sentences the verified citations support; True when something was dropped.
+
+    A sentence whose markers are all unsupported is dropped. In a sentence with some supported markers
+    the unsupported ones are removed. A sentence without any marker is kept unless it states a number
+    (a figure, date or period must always carry a citation).
+    """
+    kept: list[str] = []
+    dropped = False
+    for sentence in split_sentences(answer):
+        markers = markers_in(sentence)
+        if markers:
+            bad = {m for m in markers if m not in supported}
+            if len(bad) == len(markers):
+                dropped = True
+                continue
+            if bad:
+                body = sentence.rstrip()
+                sentence = strip_markers(body, bad) + sentence[len(body) :]
+            kept.append(sentence)
+        elif _DIGIT.search(sentence):
+            dropped = True
+        else:
+            kept.append(sentence)
+    while kept and kept[-1].strip().endswith(":"):  # a lead-in whose list was dropped
+        kept.pop()
+        dropped = True
+    text = re.sub(r"\n{3,}", "\n\n", "".join(kept)).strip()
+    return text, dropped
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCitation:
     marker: str
@@ -216,6 +263,7 @@ class Verification:
     dropped: tuple[str, ...] = ()  # reasons, e.g. "S9:unknown_source", "S1:quote_not_found"
     uncited_markers: tuple[str, ...] = ()  # [Sn] in the answer without a valid citation
     flags: tuple[str, ...] = field(default_factory=tuple)
+    failed: tuple[tuple[str, str], ...] = ()  # (marker, quote) of every citation that did not verify
 
     @property
     def ok(self) -> bool:
@@ -237,6 +285,7 @@ def verify_citations(answer: ModelAnswer, sources: Mapping[str, str], *, min_sco
     """GO-1: keep only citations whose source exists and whose quote is found in that source."""
     kept: dict[str, VerifiedCitation] = {}
     dropped: list[str] = []
+    failed: list[tuple[str, str]] = []
     for cit in answer.citations:
         marker = normalize_marker(cit.source)
         if marker is None or marker not in sources:
@@ -245,10 +294,12 @@ def verify_citations(answer: ModelAnswer, sources: Mapping[str, str], *, min_sco
         quote = cit.quote.strip().strip('"').strip()
         if len(normalize_for_quote(quote)) < MIN_QUOTE_CHARS:
             dropped.append(f"{marker}:quote_too_short")
+            failed.append((marker, quote))
             continue
         score = quote_score(quote, sources[marker])
         if score < min_score:
             dropped.append(f"{marker}:quote_not_found")
+            failed.append((marker, quote))
             continue
         # Fuzzy matching forgives a changed digit or two; amounts and dates must match exactly
         # (a prefix is allowed, for a quote cut off in the middle of its last number).
@@ -256,6 +307,7 @@ def verify_citations(answer: ModelAnswer, sources: Mapping[str, str], *, min_sco
         quote_numbers = _numbers(normalize_for_quote(quote))
         if not all(any(c.startswith(n) for c in chunk_numbers) for n in quote_numbers):
             dropped.append(f"{marker}:quote_number_mismatch")
+            failed.append((marker, quote))
             continue
         best = kept.get(marker)
         if best is None or score > best.score:  # one citation per source, the best-matching quote
@@ -267,7 +319,7 @@ def verify_citations(answer: ModelAnswer, sources: Mapping[str, str], *, min_sco
     if uncited:
         flags.append("uncited_marker")
     ordered = sorted(kept.values(), key=lambda c: int(c.marker[1:]))
-    return Verification(tuple(ordered), tuple(dropped), uncited, tuple(flags))
+    return Verification(tuple(ordered), tuple(dropped), uncited, tuple(flags), tuple(failed))
 
 
 # ---------------------------------------------------------------- full output check (GO-1..GO-7, GO-9)
@@ -293,6 +345,12 @@ class AnswerCheck:
     flags: tuple[str, ...] = ()
     leak: str | None = None
     language_ok: bool = True  # False: the answer text is not in the expected language / script
+    trimmed: bool = False  # unsupported sentences were removed from `answer`
+
+    @property
+    def supported(self) -> bool:
+        """Some verified citation and some answer text remain after trimming (partial support)."""
+        return bool(self.verification and self.verification.citations and self.answer)
 
 
 def evaluate_answer(
@@ -331,10 +389,13 @@ def evaluate_answer(
 
     verification = verify_citations(parsed, sources, min_score=min_score)
     flags.extend(verification.flags)
-    cleaned = strip_markers(answer_text, set(verification.uncited_markers))
+    cleaned, trimmed = answer_text, False
+    if verification.uncited_markers:
+        # Keep the sentences the verified citations support, drop the others (never an uncited fact).
+        cleaned, trimmed = trim_to_supported(answer_text, verification.cited_markers)
     parts_t = tuple(parts)
     language_ok = answer_language_ok(
-        cleaned, answer_language
+        cleaned or answer_text, answer_language
     )  # checked whatever else is wrong, so a retry can fix both
     if not language_ok:
         flags.append("language_mismatch")
@@ -347,4 +408,6 @@ def evaluate_answer(
         flags.append("directive_advice")
     else:
         kind = CheckKind.OK
-    return AnswerCheck(kind, parsed, verification, cleaned, parts_t, tuple(flags), language_ok=language_ok)
+    return AnswerCheck(
+        kind, parsed, verification, cleaned, parts_t, tuple(flags), language_ok=language_ok, trimmed=trimmed
+    )

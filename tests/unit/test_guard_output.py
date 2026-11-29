@@ -15,6 +15,7 @@ from app.generation.answer import (
     normalize_for_quote,
     parse_answer,
     strip_markers,
+    trim_to_supported,
     verify_citations,
 )
 from app.generation.prompts import (
@@ -22,6 +23,8 @@ from app.generation.prompts import (
     ContextSource,
     build_system_prompt,
     build_user_prompt,
+    citation_retry_instruction,
+    mark_superseded,
     render_source,
 )
 from app.guardrails.advice import has_directive_advice, match_referrals, parse_referrals
@@ -432,3 +435,75 @@ def test_scope_labels() -> None:
         in system
     )
     assert 'label them "Official source" and "Your upload"' in system
+
+
+# ---------------------------------------------------------------- partial support, amendments, supersession
+
+
+def test_trim_keeps_supported_sentences_and_drops_the_rest() -> None:
+    text = "Give 15 days notice [S1]. File within 30 days [S2]. Both apply [S1, S2]. See the office."
+    kept = "Give 15 days notice [S1]. Both apply [S1]. See the office."
+    assert trim_to_supported(text, {"S1"}) == (kept, True)
+    assert trim_to_supported(text, {"S1", "S2"}) == (text, False)
+    assert trim_to_supported(text, set()) == ("See the office.", True)
+
+
+def test_trim_drops_a_marker_free_sentence_with_a_number_and_a_dangling_lead_in() -> None:
+    assert trim_to_supported("Fee is Rs 9,000 [S1]. It takes 3 days.", {"S1"}) == (
+        "Fee is Rs 9,000 [S1].",
+        True,
+    )
+    assert trim_to_supported("Steps:\n- Pay [S2]\n- Sign [S2]", {"S1"}) == ("", True)
+    assert trim_to_supported("Steps:\n- Pay [S1]\n- Sign [S2]", {"S1"}) == ("Steps:\n- Pay [S1]", True)
+
+
+def test_evaluate_answer_trims_on_partial_support_and_reports_failed_quotes() -> None:
+    raw = (
+        '{"answerable": true, "answer": "Fee is Rs 9,000 [S1]. Delivery in 3 days [S2].", '
+        '"citations": [{"source": "S1", "quote": "Urgent passport fee for 36 pages is Rs 9,000"}, '
+        '{"source": "S2", "quote": "delivery happens within three days"}]}'
+    )
+    check = evaluate_answer(
+        raw,
+        SOURCES,
+        system_prompt=build_system_prompt(LanguageCode.EN),
+        canary=CANARY_TOKEN,
+        answer_language=LanguageCode.EN,
+        min_score=90,
+    )
+    assert check.kind is CheckKind.CITATIONS and check.supported and check.trimmed
+    assert check.answer == "Fee is Rs 9,000 [S1]."
+    assert check.verification is not None
+    assert check.verification.failed == (("S2", "delivery happens within three days"),)
+    assert "delivery happens within three days" in citation_retry_instruction(check.verification.failed)
+
+
+def test_system_prompt_explains_amendment_notation_and_conflicts() -> None:
+    system = build_system_prompt(LanguageCode.EN)
+    for needle in (
+        "AMENDED LEGISLATION",
+        "5[new words]",
+        "wording now in force",
+        "7[ ]",
+        '"previously ..."',
+        "never answer from just one of them",
+        "status attribute",
+    ):
+        assert needle in system
+
+
+def _src(marker: str, date: str | None, **kw: str) -> ContextSource:
+    fields = {"agency": "Sindh", "jurisdiction": "sindh", "topic": "consumer", "file": marker} | kw
+    return ContextSource(marker, "text", "public", date=date, **fields)
+
+
+def test_mark_superseded_follows_adr_0001() -> None:
+    old, new = _src("S1", "2015-03-18"), _src("S2", "2023-08-11")
+    marked = mark_superseded([old, new])
+    assert marked[0].status == "older version, superseded by S2 dated 2023-08-11" and marked[1].status is None
+    assert 'status="older version' in render_source(marked[0])
+    assert mark_superseded([_src("S1", None), new])[0].status is None  # no date: never superseded
+    assert mark_superseded([old, _src("S2", "2023-08-11", topic="tax")])[0].status is None
+    assert mark_superseded([old, _src("S2", "2023-08-11", jurisdiction="punjab")])[0].status is None
+    private = ContextSource("S3", "t", "private", "Sindh", "sindh", "2024-01-01", "x", 1, "consumer")
+    assert mark_superseded([old, private])[0].status is None  # uploads never take part

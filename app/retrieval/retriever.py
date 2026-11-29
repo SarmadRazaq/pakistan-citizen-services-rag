@@ -9,8 +9,12 @@
 4. Rerank the top `candidates_k` against every distinct query variant (at most 3, one concurrent
    `rerank` call per variant over the same passages) and keep the **maximum** score per candidate, so a
    Roman Urdu or Urdu-script question is also judged on its English rewrite.
-5. Context = the top `context_k` with `rerank_score ≥ tau_keep`, at least one; `max_rerank` drives the
-   relevance gate in the ask pipeline.
+5. Context = the top `context_k` with `rerank_score ≥ tau_keep` (at most `max_context_per_document` per
+   document while others qualify), at least one; then, with the reranker on, the dense safety net (up to
+   `dense_keep_k` more by dense similarity ≥ `tau_keep_dense`) and the adjacent chunk of any table kept.
+   `Candidate.kept_by` records why. `max_rerank` and `max_similarity` drive the relevance gate
+   (`RetrievalResult.insufficient`) in the ask pipeline. Table chunks are linearised for the reranker only
+   (`passages.rerank_passage`); the stored and displayed text is untouched.
 
 Eval overrides (`RetrievalQuery.overrides`, from the `X-Eval-Config` header; absent in normal serving):
 - `retrieval_mode` `dense` / `sparse` searches a single leg (the other leg is never queried);
@@ -25,7 +29,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import structlog
 from rapidfuzz import fuzz
@@ -42,6 +48,7 @@ from app.protocols import (
     ScoredPoint,
     VectorStore,
 )
+from app.retrieval.passages import rerank_passage
 
 log = structlog.get_logger(__name__)
 
@@ -149,6 +156,61 @@ class HybridRetriever:
                 raise RuntimeError("reranker returned a different number of scores than passages")
         return [max(column) for column in zip(*per_variant, strict=True)]
 
+    def _select_by_gate_score(
+        self, top: list[ScoredPoint], order: list[int], gate_scores: list[float], context_k: int, cap: int
+    ) -> list[int]:
+        """Top `context_k` with score at least `tau_keep`, at most `max_context_per_document` per document
+        while other qualifying chunks remain (a second document, say the one that contradicts the first, gets
+        a seat); leftover seats go back to the skipped chunks in order. `cap` 0 turns the cap off."""
+        chosen: list[int] = []
+        deferred: list[int] = []
+        per_doc: dict[str, int] = {}
+        for i in order:
+            if len(chosen) >= context_k:
+                break
+            if gate_scores[i] < self._settings.tau_keep:
+                continue
+            doc = top[i].payload.doc_id
+            if cap > 0 and per_doc.get(doc, 0) >= cap:
+                deferred.append(i)
+                continue
+            per_doc[doc] = per_doc.get(doc, 0) + 1
+            chosen.append(i)
+        chosen.extend(deferred[: max(0, context_k - len(chosen))])
+        return chosen
+
+    def _dense_safety_net(self, top: list[ScoredPoint], kept: Mapping[int, str]) -> list[int]:
+        """Up to `dense_keep_k` not-yet-kept candidates by dense similarity, if >= tau_keep_dense."""
+        k = self._settings.dense_keep_k
+        if k <= 0:
+            return []
+        by_similarity = sorted(
+            (i for i in range(len(top)) if i not in kept), key=lambda i: (-top[i].similarity, i)
+        )
+        return [i for i in by_similarity[:k] if top[i].similarity >= self._settings.tau_keep_dense]
+
+    @staticmethod
+    def _table_siblings(top: list[ScoredPoint], kept: Mapping[int, str]) -> list[int]:
+        """Candidates that are the adjacent chunk (index +-1, same document and section) of a kept table chunk
+        and are tables themselves: a table split across chunks is read whole or not at all."""
+        added: list[int] = []
+        for i in list(kept):
+            a = top[i].payload
+            if not a.is_table:
+                continue
+            for j, other in enumerate(top):
+                b = other.payload
+                if (
+                    j not in kept
+                    and j not in added
+                    and b.is_table
+                    and b.doc_id == a.doc_id
+                    and b.section_path == a.section_path
+                    and abs(b.chunk_index - a.chunk_index) == 1
+                ):
+                    added.append(j)
+        return added
+
     async def retrieve(self, ctx: TenantContext, query: RetrievalQuery) -> RetrievalResult:
         variants = self._variants(query)
         if not variants:
@@ -197,7 +259,15 @@ class HybridRetriever:
         do_rerank = overrides.rerank and self._settings.reranker_provider != "none"
         t = time.perf_counter()
         if do_rerank:
-            scores = await self._rerank_max(variants, [p.payload.text for p in top]) if top else []
+            passages = [
+                rerank_passage(
+                    p.payload,
+                    table_aware=self._settings.rerank_table_aware,
+                    max_chars=self._settings.rerank_passage_max_chars,
+                )
+                for p in top
+            ]
+            scores = await self._rerank_max(variants, passages) if top else []
             gate_scores = scores
             order = sorted(range(len(top)), key=lambda i: (-scores[i], i))
         else:
@@ -207,14 +277,29 @@ class HybridRetriever:
         latency["rerank"] = _ms(t)
 
         context_k = max(1, query.context_k)
-        context_idx: set[int] = set()
-        for i in order:
-            if len(context_idx) >= context_k:
-                break
-            if gate_scores[i] >= self._settings.tau_keep:
-                context_idx.add(i)
-        if not context_idx and order:
-            context_idx.add(order[0])  # at least one chunk; the relevance gate decides on max_rerank
+        cap = self._settings.max_context_per_document if do_rerank else 0  # rerank=false: as before
+        kept_by: dict[int, Literal["rerank", "dense", "table_sibling"]] = {}
+        for i in self._select_by_gate_score(top, order, gate_scores, context_k, cap):
+            kept_by[i] = "rerank"
+        if not kept_by and order:
+            kept_by[order[0]] = "rerank"  # at least one chunk; the relevance gate decides
+        if do_rerank:
+            # The reranker is the weak link for tables and paraphrases: dense hits and split-table siblings
+            # still reach the model. Skipped for rerank=false, where the gate score already is the dense one.
+            for i in self._dense_safety_net(top, kept_by):
+                kept_by[i] = "dense"
+            if self._settings.table_sibling_context:
+                for i in self._table_siblings(top, kept_by):
+                    kept_by[i] = "table_sibling"
+        context_idx = set(kept_by)
+        log.info(
+            "retrieval.context_selected",
+            by_rerank=sum(1 for v in kept_by.values() if v == "rerank"),
+            by_dense=sum(1 for v in kept_by.values() if v == "dense"),
+            by_table_sibling=sum(1 for v in kept_by.values() if v == "table_sibling"),
+            candidates=len(top),
+            reranked=do_rerank,
+        )
 
         candidates = tuple(
             Candidate(
@@ -222,6 +307,7 @@ class HybridRetriever:
                 rank=rank,
                 rerank_score=scores[i] if do_rerank else None,
                 used_in_context=i in context_idx,
+                kept_by=kept_by.get(i),
             )
             for rank, i in enumerate(order, start=1)
         )
@@ -232,4 +318,5 @@ class HybridRetriever:
             context=context,
             max_rerank=max(gate_scores) if gate_scores else None,
             latency_ms=latency,
+            max_similarity=max((p.similarity for p in top), default=None),
         )
