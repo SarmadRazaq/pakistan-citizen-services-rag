@@ -62,17 +62,18 @@ Prompts as typed by the student (spelling kept), with what the assistant did:
 
 ## Chat history
 
-The project was built over three Claude Code sessions. Each is exported to Markdown in [docs/ai-usage/](docs/ai-usage/).
+The project was built over four Claude Code sessions. Each is exported to Markdown in [docs/ai-usage/](docs/ai-usage/).
 
 **What each export contains:**
 - every message the student typed, and the assistant's text replies;
 - not the tool calls and their output, the assistant's internal reasoning, system reminders, skill instructions, or messages between subagents;
 - not long pasted documents (such as the assignment brief, which is not redistributed), which are replaced by a one-line note.
 
-Emails, tokens, keys, passwords and local paths are redacted. The exports were made from the session transcripts on 29 Nov 2026, so session 3 stops at that point.
+Emails, tokens, keys, passwords and local paths are redacted. Sessions 1 and 2 were exported on 29 Nov 2026; sessions 3 and 4 were exported again on 30 Nov 2026, so session 3 stops at that point.
 
 | Session | Dates | Covers | File |
 |---|---|---|---|
 | 1 | 22 Nov 2026 | Reading the brief, choosing the corpus (Pakistani citizen services rather than university websites), checking the official sources and their terms, decisions D1–D5, the scaffold, creating the GitHub repository | [session-1-2026-11-22.md](docs/ai-usage/session-1-2026-11-22.md) |
 | 2 | 24–25 Nov 2026 | Glossary and ADRs, rewriting the git history without AI attribution, SweetClaude setup (Opus plans, Sonnet implements), ISSUE-001 to ISSUE-003 and merging the work branches into `feature/mvp-integration`, a hardening pass, DESIGN.md and the notebooks, the switch from NVIDIA to OpenAI | [session-2-2026-11-24-to-25.md](docs/ai-usage/session-2-2026-11-24-to-25.md) |
-| 3 | 22–29 Nov 2026 (continued from session 1) | Building the project, the rubric gap analysis, DESIGN.md, the golden set and evaluation runs, the merge to `main`, guest access and the UI redesign, edge-case testing and the 22 fixes, the RAGAS rerun, AI usage docs, referral verification and deployment notes | [session-3-2026-11-22-to-29.md](docs/ai-usage/session-3-2026-11-22-to-29.md) |
+| 3 | 22–30 Nov 2026 (continued from session 1) | Building the project, the rubric gap analysis, DESIGN.md, the golden set and evaluation runs, the merge to `main`, guest access and the UI redesign, edge-case testing and the 22 fixes, the RAGAS rerun, AI usage docs, referral verification and deployment notes; then the seven retrieval and answer fixes and their eval rerun, five more answer fixes built while the OpenAI account had no credit, the submission document, "Ask about this document" and the rubric gap review | [session-3-2026-11-22-to-29.md](docs/ai-usage/session-3-2026-11-22-to-29.md) |
+| 4 | 29 Nov 2026 (handed off from session 3) | Verifying the eight referral contacts, exporting the chat history, Docker fixes and the AWS deployment setup (PR #16), merging PR #17, and the labelling page for the judge calibration | [session-4-2026-11-29-deploy-prep.md](docs/ai-usage/session-4-2026-11-29-deploy-prep.md) |
