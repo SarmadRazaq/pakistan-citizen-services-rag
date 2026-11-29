@@ -5,6 +5,18 @@ The plan is `PROJECT_BLUEPRINT.md` §10. Every table between `<!-- EVAL:START �
 `<!-- EVAL:END … -->` markers is **generated** by `python -m evals.run` (or re-rendered with
 `python -m evals.report evals/results/<timestamp>`). Edit the prose around the markers, never inside.
 
+> **What these numbers cover.** The published run is `approved-test-2026-11-29-fixes`. Six changes on `main`
+> came after it and are covered by unit tests only:
+> - the coverage pass;
+> - tables shown to the generator as `Header: value` rows;
+> - the superseded-source note;
+> - the advice-scope instruction;
+> - one sub-query per province (DESIGN.md §4.6, §4.8);
+> - "Ask about this document" (`doc_ids`), which only changes requests that pin a Document, so the golden set does not exercise it.
+>
+> They were not measured because the OpenAI account ran out of credit. Rerunning the command below on the current
+> code will give different numbers from the tables here until the results are refreshed.
+
 ## How to reproduce
 
 ```powershell

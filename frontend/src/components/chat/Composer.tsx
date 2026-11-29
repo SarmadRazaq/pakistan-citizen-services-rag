@@ -2,12 +2,14 @@
 
 import { useEffect, useId, useImperativeHandle, useRef, useState, type KeyboardEvent, type Ref } from "react";
 
+import type { SelectedDoc } from "@/lib/askdoc";
+import { api } from "@/lib/client";
 import { MAX_QUESTION_CHARS } from "@/lib/config";
 import { ANSWER_LANGUAGE_OPTIONS, JURISDICTION_LABEL, SCOPE_OPTIONS } from "@/lib/labels";
 import { isArabicScript } from "@/lib/text";
-import type { AnswerLanguage, Jurisdiction, Scope } from "@/lib/types";
+import type { AnswerLanguage, DocumentOut, Jurisdiction, Scope } from "@/lib/types";
 
-import { ArrowUpIcon, CheckIcon, CloseIcon, MicIcon, SlidersIcon, StopIcon } from "../Icons";
+import { ArrowUpIcon, CheckIcon, CloseIcon, FileIcon, MicIcon, SlidersIcon, StopIcon } from "../Icons";
 import { cx } from "../ui";
 import { IconButton } from "./IconButton";
 import { MAX_RECORDING_S, useVoiceInput } from "./useVoiceInput";
@@ -16,9 +18,11 @@ export type AskOptions = {
   answerLanguage: AnswerLanguage;
   scope: Scope;
   jurisdiction: Jurisdiction | "auto";
+  /** The one Document every ask is limited to, or null for all Documents. */
+  document: SelectedDoc | null;
 };
 
-export const DEFAULT_OPTIONS: AskOptions = { answerLanguage: "auto", scope: "all", jurisdiction: "auto" };
+export const DEFAULT_OPTIONS: AskOptions = { answerLanguage: "auto", scope: "all", jurisdiction: "auto", document: null };
 
 export type ComposerHandle = {
   focus: () => void;
@@ -51,8 +55,27 @@ function Meter({ level }: { level: number }) {
 function OptionsPopover({ options, onChange }: { options: AskOptions; onChange: (o: AskOptions) => void }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
-  const ids = { lang: useId(), scope: useId(), prov: useId(), pop: useId() };
-  const custom = options.answerLanguage !== "auto" || options.scope !== "all" || options.jurisdiction !== "auto";
+  const ids = { lang: useId(), scope: useId(), prov: useId(), doc: useId(), pop: useId() };
+  const custom =
+    options.answerLanguage !== "auto" || options.scope !== "all" || options.jurisdiction !== "auto" || options.document !== null;
+
+  // The Document list is fetched the first time the popover opens (first page only).
+  const [docs, setDocs] = useState<DocumentOut[] | null>(null);
+  const docsRequested = useRef(false);
+  useEffect(() => {
+    if (!open || docsRequested.current) return;
+    docsRequested.current = true;
+    api
+      .listDocuments({ scope: "all", limit: 100 })
+      .then((page) => setDocs(page.items.filter((d) => d.status === "READY")))
+      .catch(() => {
+        docsRequested.current = false; // try again next time it opens
+        setDocs([]);
+      });
+  }, [open]);
+  const sel = options.document;
+  const docList = docs ?? [];
+  const docChoices = sel && !docList.some((d) => d.id === sel.id) ? [{ id: sel.id, file_name: sel.name }, ...docList] : docList;
 
   useEffect(() => {
     if (!open) return;
@@ -132,12 +155,34 @@ function OptionsPopover({ options, onChange }: { options: AskOptions; onChange: 
             </div>
           </fieldset>
           <div className="flex flex-col gap-1">
+            <label htmlFor={ids.doc} className="text-sm text-muted">
+              Document
+            </label>
+            <select
+              id={ids.doc}
+              value={sel?.id ?? ""}
+              onChange={(e) => {
+                const d = docChoices.find((x) => x.id === e.target.value);
+                onChange({ ...options, document: d ? { id: d.id, name: d.file_name } : null });
+              }}
+              className={SELECT}
+            >
+              <option value="">All documents</option>
+              {docChoices.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.file_name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex flex-col gap-1">
             <label htmlFor={ids.scope} className="text-sm text-muted">
               Search in
             </label>
             <select
               id={ids.scope}
-              value={options.scope}
+              value={sel ? "all" : options.scope}
+              disabled={sel !== null}
               onChange={(e) => onChange({ ...options, scope: e.target.value as Scope })}
               className={SELECT}
             >
@@ -296,6 +341,25 @@ export function Composer({
           <button type="button" onClick={voice.clearError} aria-label="Dismiss message" className="-me-1 -mt-0.5 shrink-0 rounded-md p-1 text-muted hover:text-fg">
             <CloseIcon size={16} />
           </button>
+        </div>
+      )}
+
+      {options.document && (
+        <div className="mx-1 mb-2 flex">
+          <span className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-full bg-accent-tint ps-3 pe-1 text-sm text-fg">
+            <FileIcon size={16} />
+            <span className="min-w-0 [overflow-wrap:anywhere]" dir="auto">
+              Asking about: <bdi className="font-bold">{options.document.name}</bdi>
+            </span>
+            <button
+              type="button"
+              onClick={() => onOptionsChange({ ...options, document: null })}
+              aria-label={`Stop asking about ${options.document.name}`}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-muted hover:bg-surface-2 hover:text-fg"
+            >
+              <CloseIcon size={16} />
+            </button>
+          </span>
         </div>
       )}
 

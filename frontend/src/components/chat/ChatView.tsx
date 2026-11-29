@@ -1,8 +1,10 @@
 "use client";
 
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { docParam } from "@/lib/askdoc";
+import { api } from "@/lib/client";
 import { TOPIC_STARTERS } from "@/lib/labels";
 import { ApiError } from "@/lib/problem";
 import { useMemorySetting, useVoiceSetting } from "@/lib/settings";
@@ -98,11 +100,48 @@ const LOAD_FAILED = new ApiError({
 export function ChatView() {
   const params = useSearchParams();
   const urlId = params.get("c");
+  const router = useRouter();
+  const linkedDoc = docParam(params.get("doc"));
   const conv = useConversations();
   const { setActiveId, newChatNonce } = conv;
   const toast = useToast();
   const { isGuest } = useSession();
   const [options, setOptions] = useState<AskOptions>(DEFAULT_OPTIONS);
+  // "Ask about this document" link from the Documents page: /?doc=<id>. Only the id is read from
+  // the URL; the name shown comes from the server. The param is removed so a refresh does not re-pin.
+  useEffect(() => {
+    if (!params.has("doc")) return; // presence, not value: an empty ?doc= is removed too
+    const rest = new URLSearchParams(params.toString());
+    rest.delete("doc");
+    router.replace(rest.size ? `/?${rest}` : "/");
+  }, [params, router]);
+  const pinnedFor = useRef<string | null>(null);
+  useEffect(() => {
+    // Not cancelled on cleanup: the param is removed from the URL right away, which must not drop the lookup.
+    if (!linkedDoc || pinnedFor.current === linkedDoc) return;
+    pinnedFor.current = linkedDoc;
+    api
+      .getDocument(linkedDoc)
+      .then((d) => {
+        // Only a READY Document can be searched; the same rule as the Document picker.
+        if (d.status !== "READY") {
+          pinnedFor.current = null; // the same link can pin it once it is ready
+          toast({ tone: "warn", title: "Document not ready", detail: `${d.file_name} is still being read or failed to load. Ask without it, or pick another document.` });
+          return;
+        }
+        setOptions((o) => ({ ...o, document: { id: d.id, name: d.file_name } }));
+      })
+      .catch((err: unknown) => {
+        pinnedFor.current = null; // a retry of the same link looks it up again
+        if (err instanceof ApiError && err.status === 404) {
+          toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted. Ask without it, or pick another document." });
+        } else {
+          const detail = err instanceof ApiError ? err.detail || err.title : "Try the link again.";
+          toast({ tone: "warn", title: "Could not load the document", detail });
+        }
+      });
+  }, [linkedDoc, toast]);
+
   const [useMemory] = useMemorySetting();
   const [voice] = useVoiceSetting();
   const composer = useRef<ComposerHandle>(null);
@@ -153,6 +192,7 @@ export function ChatView() {
   useEffect(() => {
     if (newChatNonce === firstNonce.current) return;
     reset();
+    setOptions((o) => (o.document ? { ...o, document: null } : o)); // a new chat starts with all documents
     setSources(null);
     setDebugTurn(null);
     stopSpeech();

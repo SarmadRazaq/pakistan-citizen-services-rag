@@ -11,6 +11,7 @@ import { formatBytes } from "@/lib/text";
 import type { DocumentOut, Scope } from "@/lib/types";
 
 import { Dialog } from "../Dialog";
+import { ChatIcon } from "../Icons";
 import { useSession } from "../Session";
 import { useToast } from "../Toast";
 import { Button, ProblemAlert, ScopeBadge, Spinner, StatusBadge, cx } from "../ui";
@@ -281,6 +282,16 @@ export function DocumentsView() {
                             >
                               Open the original<span className="sr-only"> (opens in a new tab)</span>
                             </a>
+                          )}
+                          {d.status === "READY" && (
+                            <Link
+                              href={`/?doc=${encodeURIComponent(d.id)}`}
+                              aria-label={`Ask about ${d.file_name}`}
+                              className="inline-flex min-h-9 items-center gap-1 text-accent underline underline-offset-4"
+                            >
+                              <ChatIcon size={16} />
+                              Ask about this document
+                            </Link>
                           )}
                           {canModify(d) && (
                             <>
