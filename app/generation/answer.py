@@ -292,6 +292,7 @@ class AnswerCheck:
     unanswered_parts: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
     leak: str | None = None
+    language_ok: bool = True  # False: the answer text is not in the expected language / script
 
 
 def evaluate_answer(
@@ -332,14 +333,18 @@ def evaluate_answer(
     flags.extend(verification.flags)
     cleaned = strip_markers(answer_text, set(verification.uncited_markers))
     parts_t = tuple(parts)
+    language_ok = answer_language_ok(
+        cleaned, answer_language
+    )  # checked whatever else is wrong, so a retry can fix both
+    if not language_ok:
+        flags.append("language_mismatch")
     if not verification.ok:
         kind = CheckKind.CITATIONS
-    elif not answer_language_ok(cleaned, answer_language):
+    elif not language_ok:
         kind = CheckKind.LANGUAGE
-        flags.append("language_mismatch")
     elif advice_request and has_directive_advice(cleaned):
         kind = CheckKind.DIRECTIVE_ADVICE
         flags.append("directive_advice")
     else:
         kind = CheckKind.OK
-    return AnswerCheck(kind, parsed, verification, cleaned, parts_t, tuple(flags))
+    return AnswerCheck(kind, parsed, verification, cleaned, parts_t, tuple(flags), language_ok=language_ok)

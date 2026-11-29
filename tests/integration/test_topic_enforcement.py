@@ -150,3 +150,20 @@ async def test_patch_private_free_text_topic_is_stored_as_given(
     doc = await _upload(service, tmp_path, "private", None, ctx=USER)
     patched = await service.patch(USER, doc.id, DocumentMetadata(topic="My Notes"))
     assert patched.topic == "My Notes"
+
+
+@pytest.mark.parametrize("field", ["title", "agency", "topic"])
+def test_whitespace_only_metadata_is_cleared_like_null(field: str) -> None:
+    blank = DocumentMetadata(**{field: "   "})
+    nulled = DocumentMetadata(**{field: None})
+    assert getattr(blank, field) is None
+    assert blank.model_dump(exclude_unset=True) == nulled.model_dump(exclude_unset=True) == {field: None}
+    assert DocumentMetadata().model_dump(exclude_unset=True) == {}  # {} stays a no-op
+
+
+async def test_patch_whitespace_title_clears_it(service: IngestionService, tmp_path: Path) -> None:
+    doc = await _upload(service, tmp_path, "public", "tax")
+    patched = await service.patch(ADMIN, doc.id, DocumentMetadata(title="Tax guide"))
+    assert patched.title == "Tax guide"
+    patched = await service.patch(ADMIN, doc.id, DocumentMetadata(title="   "))
+    assert patched.title is None

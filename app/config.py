@@ -97,6 +97,7 @@ class Settings(BaseSettings):
     embedding_dimension: int = 1024  # text-embedding-3-large is truncated to this via the dimensions API
     reranker_provider: RerankerProvider = "local"  # local | none (gate on dense similarity)
     hosted_retrieval_timeout_s: float = 20.0
+    reranker_warmup: bool = True  # load the local reranker in the background at startup
     # Ollama answers when every hosted model failed (degraded=True). Off by default; required by
     # private_context_policy=local_only.
     local_fallback_enabled: bool = False
@@ -116,6 +117,7 @@ class Settings(BaseSettings):
     qdrant_timeout_s: float = 5.0
     database_url: str = "sqlite+aiosqlite:///./data/app.sqlite3"
     storage_dir: Path = Path("./storage")
+    eval_results_dir: Path = Path("evals/results")  # saved `python -m evals.run` output, read by GET /evals/*
 
     # --- Retrieval / chunking ---
     chunk_size_tokens: int = 512
@@ -140,6 +142,14 @@ class Settings(BaseSettings):
     rate_limit_ask: str = "30/minute"
     rate_limit_upload: str = "10/minute"
     rate_limit_login: str = "5/minute"
+    rate_limit_guest: str = "20/hour"  # POST /auth/guest, per client IP
+    rate_limit_audio: str = "30/minute"  # POST /audio/transcribe and /audio/speech, per user
+
+    # --- Voice (ADR 0002): OpenAI audio models, reached with the same base URL and key as the LLM ---
+    audio_transcribe_model: str = "gpt-4o-mini-transcribe"
+    audio_tts_model: str = "gpt-4o-mini-tts"
+    audio_max_mb: int = Field(default=10, ge=1)
+    audio_timeout_s: float = 60.0
 
     # --- Multi-tenancy (§5.8) ---
     public_owner_id: str = "u_public"
@@ -165,6 +175,7 @@ class Settings(BaseSettings):
     # --- Auth / observability ---
     jwt_secret: SecretStr = SecretStr(DEFAULT_JWT_SECRET)
     jwt_ttl_min: int = 30
+    guest_token_ttl_hours: int = 168  # guest sessions live longer than signed-in ones (7 days)
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = None
@@ -248,6 +259,10 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def audio_max_bytes(self) -> int:
+        return self.audio_max_mb * 1024 * 1024
 
     @property
     def sync_ingest_max_bytes(self) -> int:

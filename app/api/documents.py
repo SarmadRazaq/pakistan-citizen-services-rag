@@ -8,6 +8,8 @@ from typing import Annotated
 import anyio
 import structlog
 from fastapi import APIRouter, File, Form, Query, Response, UploadFile, status
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 
 from app.api.deps import DocumentServiceDep, SettingsDep, TenantDep
 from app.api.responses import problems
@@ -111,7 +113,12 @@ async def upload_document(
         "topic": topic,
         "effective_date": effective_date,
     }
-    metadata = DocumentMetadata(**{k: v for k, v in fields.items() if v not in (None, "")})
+    try:
+        metadata = DocumentMetadata(**{k: v for k, v in fields.items() if v not in (None, "")})
+    except ValidationError as exc:  # same 422 problem+json the PATCH body gets, not a 500
+        raise RequestValidationError(
+            [{**err, "loc": ("form", *err["loc"])} for err in exc.errors(include_url=False)]
+        ) from None
     uploaded = await _spool(file, settings)
     try:
         doc, accepted = await service.upload(tenant, uploaded, visibility=visibility.value, metadata=metadata)

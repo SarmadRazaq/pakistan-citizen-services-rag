@@ -5,33 +5,44 @@
   writes one `RequestLog` row without the question text.
 - `search` is retrieval only.
 - `feedback` is accepted only on the caller's own `request_id` (another user's → 404, E38).
+- `open_stream` is `ask` as server-sent events (ADR 0002): everything that can fail with a normal
+  error is checked before the stream opens; a failure after that arrives as an `error` event.
+
+Chat (ADR 0002): a request may continue a saved conversation. The service loads the last messages,
+hands the pipeline the history and the user's memories, then stores the turn (refusals too) and, for an
+answered turn, starts the background memory extraction.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Callable, Sequence
-from datetime import date
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from time import perf_counter
 from typing import Any
 
 import structlog
 from sqlalchemy import select
 
+from app.chat.conversations import ConversationService
+from app.chat.memory import MemoryService
 from app.config import Settings
 from app.core.context import get_request_id
-from app.core.errors import AppError, ErrorCode
+from app.core.errors import AppError, ErrorCode, problem_body
 from app.core.eval_overrides import EvalOverrides
-from app.core.ids import new_feedback_id
+from app.core.ids import new_conversation_id, new_feedback_id, new_message_id
 from app.core.tenancy import TenantContext, Visibility
 from app.db.models import Document, Feedback, RequestLog, utcnow
 from app.db.session import Database
 from app.generation.answer import VerifiedCitation
 from app.generation.graph import AskState, PipelineDeps, build_graph
-from app.generation.prompts import PROMPT_VERSION
+from app.generation.prompts import PROMPT_VERSION, HistoryTurn, message
 from app.generation.query_understanding import QueryUnderstanding, detect_language
+from app.generation.streaming import EventSink, StreamEvent
 from app.guardrails.advice import Referral, load_referrals
-from app.guardrails.input_guards import sanitize
+from app.guardrails.input_guards import InputGuardResult, check_question, sanitize
 from app.guardrails.output_guards import third_party_notice
 from app.observability.cost import ModelUsage, request_cost
 from app.protocols import (
@@ -54,6 +65,8 @@ from app.schemas import (
     Jurisdiction,
     LanguageCode,
     LanguageInfo,
+    Notice,
+    NoticeCode,
     Outcome,
     ProviderInfo,
     RetrievalInfo,
@@ -149,6 +162,25 @@ def build_citation(ctx: TenantContext, marker: str, cand: Candidate, quote: str)
     )
 
 
+@dataclass(slots=True)
+class _Turn:
+    """One /ask or /ask/stream request after everything that can fail early has been checked."""
+
+    ctx: TenantContext  # narrowed to the request scope: what retrieval may read
+    owner: TenantContext  # the caller as authenticated: chats and memories are stored under it
+    request: AskRequest
+    request_id: str
+    conversation_id: str
+    is_new: bool
+    asked_at: datetime
+    message_id: str
+    history: list[HistoryTurn]
+    memories: list[str]
+    overrides: EvalOverrides | None
+    precheck: InputGuardResult | None = None
+    question_message_id: str | None = None  # the user message stored when the turn started
+
+
 class RagAskService:
     """Implements `app.protocols.AskService`."""
 
@@ -163,10 +195,16 @@ class RagAskService:
         classifier: InjectionClassifier | None = None,
         referrals: Sequence[Referral] | None = None,
         clock: Callable[[], date] = date.today,
+        conversations: ConversationService | None = None,
+        memories: MemoryService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.retriever = retriever
+        self.conversations = conversations or ConversationService(db)
+        self.memories = memories or MemoryService(db, llm_hosted)
+        # Streamed turns whose client went away: they finish and save in the background.
+        self._detached: set[asyncio.Task[None]] = set()
         if referrals is None:
             referrals = load_referrals(settings.referrals_file.resolve())
         self.deps = PipelineDeps(
@@ -244,33 +282,86 @@ class RagAskService:
         ]
         if q and any(q.usage):
             calls.insert(0, ModelUsage(self.settings.helper_model, "hosted", q.usage[0], q.usage[1]))
+        condense: LLMResult | None = state.get("condense_call")
+        if condense is not None:
+            calls.insert(
+                0,
+                ModelUsage(condense.model, condense.endpoint, condense.input_tokens, condense.output_tokens),
+            )
         return calls
 
     # ------------------------------------------------------------ ask
 
-    async def ask(
-        self, ctx: TenantContext, request: AskRequest, *, overrides: EvalOverrides | None = None
-    ) -> AskResponse:
-        started = perf_counter()
-        request_id = self._request_id(ctx)
-        ctx = ctx.with_scope(request.scope)
+    async def _prepare(
+        self,
+        ctx: TenantContext,
+        request: AskRequest,
+        overrides: EvalOverrides | None,
+        *,
+        precheck: bool,
+    ) -> _Turn:
+        """Everything that can fail with a normal error (chat, documents, streaming input guard)."""
+        owner = ctx
+        scoped = ctx.with_scope(request.scope)
         if self.settings.log_question_text:
             log.debug("ask.question", question=request.question)
+        history: list[HistoryTurn] = []
+        if request.conversation_id:
+            conversation_id, is_new = request.conversation_id, False
+            await self.conversations.require(owner, conversation_id)  # another user's id is a 404
+            history = await self.conversations.history(owner, conversation_id)
+        else:
+            conversation_id, is_new = new_conversation_id(), True
+        await self._check_doc_ids(scoped, request.doc_ids)
+        guarded: InputGuardResult | None = None
+        if precheck:
+            guarded = await check_question(
+                request.question, max_chars=self.settings.max_question_chars, classifier=self.deps.classifier
+            )
+        memories = await self.memories.texts(owner) if request.use_memory else []
+        return _Turn(
+            ctx=scoped,
+            owner=owner,
+            request=request,
+            request_id=self._request_id(ctx),
+            conversation_id=conversation_id,
+            is_new=is_new,
+            asked_at=datetime.now(UTC),
+            message_id=new_message_id(),
+            history=history,
+            memories=memories,
+            overrides=overrides,
+            precheck=guarded,
+        )
+
+    async def _execute(self, turn: _Turn, started: float, sink: EventSink | None = None) -> AskResponse:
+        """Run the pipeline, answer, log and store the turn."""
+        ctx, request, request_id = turn.ctx, turn.request, turn.request_id
+        await self._store_question(turn)
         try:
-            await self._check_doc_ids(ctx, request.doc_ids)
             initial: AskState = {
                 "ctx": ctx,
                 "request": request,
-                "overrides": overrides,
+                "overrides": turn.overrides,
+                "history": turn.history,
+                "memories": turn.memories,
                 "flags": [],
                 "timings": {},
                 "llm_calls": [],
             }
+            if sink is not None:
+                initial["sink"] = sink
+            if turn.precheck is not None:
+                initial["precheck"] = turn.precheck
             state: AskState = await self._graph.ainvoke(initial)
             error = state.get("error")
             if error is not None:
                 raise error
-        except AppError as exc:
+        except BaseException as exc:
+            # No answer will exist: drop the stored question so no client waits for it.
+            await asyncio.shield(self._discard_question(turn))
+            if not isinstance(exc, AppError):
+                raise
             await self._log_request(
                 ctx,
                 request_id,
@@ -281,6 +372,7 @@ class RagAskService:
             )
             raise
         response = self._build_response(ctx, request, request_id, state, started)
+        response = await self._store_turn(turn, state, response)
         await self._log_request(
             ctx,
             request_id,
@@ -304,8 +396,148 @@ class RagAskService:
             steps_ms=response.latency_ms,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
+            streamed=sink is not None,
+            follow_up=bool(turn.history),
         )
         return response
+
+    async def _store_question(self, turn: _Turn) -> None:
+        """Save the user's message when the turn starts, so a reload or a switch back to the chat finds it
+        (and shows it as still being answered) while the answer is being written."""
+        question = turn.precheck.text if turn.precheck is not None else turn.request.question
+        try:
+            turn.question_message_id = await self.conversations.record_question(
+                turn.owner,
+                conversation_id=turn.conversation_id,
+                is_new=turn.is_new,
+                question=question,
+                asked_at=turn.asked_at,
+            )
+        except Exception as exc:  # the chat history must never turn an answer into an error
+            log.warning("chat.persist_failed", error=type(exc).__name__)
+
+    async def _discard_question(self, turn: _Turn) -> None:
+        if turn.question_message_id is None:
+            return
+        try:
+            await self.conversations.discard_question(
+                turn.owner,
+                conversation_id=turn.conversation_id,
+                question_message_id=turn.question_message_id,
+                is_new=turn.is_new,
+            )
+        except Exception as exc:
+            log.warning("chat.discard_failed", error=type(exc).__name__)
+
+    async def _store_turn(self, turn: _Turn, state: AskState, response: AskResponse) -> AskResponse:
+        """Save the reply to the chat (refusals too) and start memory extraction."""
+        question = state.get("question") or turn.request.question
+        response = response.model_copy(
+            update={"conversation_id": turn.conversation_id, "message_id": turn.message_id}
+        )
+        try:
+            if turn.question_message_id is None:
+                raise RuntimeError("the question was not stored")
+            await self.conversations.record_answer(
+                turn.owner,
+                conversation_id=turn.conversation_id,
+                question_message_id=turn.question_message_id,
+                question=question,
+                asked_at=turn.asked_at,
+                message_id=turn.message_id,
+                response=response,
+            )
+        except Exception as exc:  # the chat history must never turn an answer into an error
+            log.warning("chat.persist_failed", error=type(exc).__name__)
+            await self._discard_question(turn)
+            return response.model_copy(
+                update={"conversation_id": None if turn.is_new else turn.conversation_id, "message_id": None}
+            )
+        if turn.request.use_memory and response.answerable:
+            self.memories.schedule_extraction(turn.owner, question)
+        return response
+
+    async def ask(
+        self, ctx: TenantContext, request: AskRequest, *, overrides: EvalOverrides | None = None
+    ) -> AskResponse:
+        started = perf_counter()
+        try:
+            turn = await self._prepare(ctx, request, overrides, precheck=False)
+        except AppError as exc:
+            await self._log_request(
+                ctx.with_scope(request.scope),
+                self._request_id(ctx),
+                route="ask",
+                status=exc.code.status,
+                started=started,
+                error_code=exc.code.slug,
+            )
+            raise
+        return await self._execute(turn, started)
+
+    async def open_stream(
+        self, ctx: TenantContext, request: AskRequest, *, overrides: EvalOverrides | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        started = perf_counter()
+        try:
+            turn = await self._prepare(ctx, request, overrides, precheck=True)
+        except AppError as exc:
+            await self._log_request(
+                ctx.with_scope(request.scope),
+                self._request_id(ctx),
+                route="ask",
+                status=exc.code.status,
+                started=started,
+                error_code=exc.code.slug,
+            )
+            raise
+        return self._stream(turn, started)
+
+    async def _stream(self, turn: _Turn, started: float) -> AsyncIterator[StreamEvent]:
+        sink = EventSink()
+        # `meta` goes through the queue so the pipeline starts before anything is yielded: a client
+        # that leaves right after `meta` must still get its turn finished and saved.
+        sink.put(
+            StreamEvent("meta", {"request_id": turn.request_id, "conversation_id": turn.conversation_id})
+        )
+
+        async def run() -> None:
+            try:
+                response = await self._execute(turn, started, sink)
+                sink.put(StreamEvent("final", response.model_dump(mode="json")))
+            except AppError as exc:
+                body = problem_body(exc.code, exc.detail, extra=exc.extra)
+                sink.put(StreamEvent("error", body | {"request_id": turn.request_id}))
+            except Exception as exc:
+                log.error("ask.stream_failed", error=type(exc).__name__)
+                body = problem_body(ErrorCode.INTERNAL_ERROR, "An internal error occurred.")
+                sink.put(StreamEvent("error", body | {"request_id": turn.request_id}))
+            finally:
+                sink.close()
+
+        task = asyncio.get_running_loop().create_task(run())
+        try:
+            while (event := await sink.queue.get()) is not None:
+                yield event
+        finally:
+            if not task.done():
+                # The client went away (a dropped connection, or Stop). Like ChatGPT, the turn still
+                # finishes and is saved, so reopening the chat (or the client's recovery) finds the
+                # answer. Its events go nowhere; the task is kept so shutdown can wait for it.
+                self._detached.add(task)
+                task.add_done_callback(self._detached.discard)
+
+    async def drain_background(self) -> None:
+        """Wait for background work (detached streams, memory extraction). Tests and shutdown."""
+        while self._detached:
+            await asyncio.gather(*list(self._detached), return_exceptions=True)
+        await self.memories.drain()
+
+    async def shutdown(self) -> None:
+        for task in list(self._detached):
+            task.cancel()
+        await asyncio.gather(*list(self._detached), return_exceptions=True)
+        await self.memories.shutdown()
 
     def _build_response(
         self, ctx: TenantContext, request: AskRequest, request_id: str, state: AskState, started: float
@@ -317,13 +549,16 @@ class RagAskService:
         citations = [build_citation(ctx, c.marker, context[int(c.marker[1:]) - 1], c.quote) for c in verified]
         cited_ids = {c.chunk_id for c in citations}
 
-        question_language = q.language if q else detect_language(state.get("question") or request.question)
+        # the user's own text, never the condensed rewrite (understand() detects it from the same text)
+        question_language = detect_language(state.get("question") or request.question)
         answer_language = state.get("answer_language") or question_language
 
         generate_calls = list(state.get("llm_calls", []))
         helper_tokens = q.usage if q else (0, 0)
-        input_tokens = helper_tokens[0] + sum(r.input_tokens for r in generate_calls)
-        output_tokens = helper_tokens[1] + sum(r.output_tokens for r in generate_calls)
+        condense: LLMResult | None = state.get("condense_call")
+        condense_tokens = (condense.input_tokens, condense.output_tokens) if condense else (0, 0)
+        input_tokens = helper_tokens[0] + condense_tokens[0] + sum(r.input_tokens for r in generate_calls)
+        output_tokens = helper_tokens[1] + condense_tokens[1] + sum(r.output_tokens for r in generate_calls)
         last = generate_calls[-1] if generate_calls else None
         provider = (
             ProviderInfo(
@@ -337,6 +572,14 @@ class RagAskService:
         notices = list(state.get("notices", []))
         if state.get("private_sent_hosted"):
             notices.append(third_party_notice(answer_language))
+        if q and q.unsupported_language and answer_language is LanguageCode.EN:
+            notices.insert(
+                0,
+                Notice(
+                    code=NoticeCode.UNSUPPORTED_LANGUAGE,
+                    message=message("unsupported_language", LanguageCode.EN),
+                ),
+            )
 
         filters: SearchFilters | None = state.get("filters")
         flags = list(dict.fromkeys(state.get("flags", [])))
@@ -382,6 +625,7 @@ class RagAskService:
             provider=provider,
             usage=Usage(input_tokens=input_tokens, output_tokens=output_tokens),
             latency_ms=timings,
+            standalone_question=state.get("standalone_question"),
         )
 
     # ------------------------------------------------------------ search
@@ -483,8 +727,18 @@ def build_ask_service(
     *,
     classifier: InjectionClassifier | None = None,
     referrals: Sequence[Referral] | None = None,
+    conversations: ConversationService | None = None,
+    memories: MemoryService | None = None,
 ) -> RagAskService:
     """Factory for app/main.py: `app.state.ask = build_ask_service(settings, db, retriever, llm, local)`."""
     return RagAskService(
-        settings, db, retriever, llm_hosted, llm_local, classifier=classifier, referrals=referrals
+        settings,
+        db,
+        retriever,
+        llm_hosted,
+        llm_local,
+        classifier=classifier,
+        referrals=referrals,
+        conversations=conversations,
+        memories=memories,
     )

@@ -48,6 +48,7 @@ class ErrorCode(Enum):
     INVALID_CREDENTIALS = (401, "Invalid credentials")
     ADMIN_REQUIRED = (403, "Admin role required")
     NOT_FOUND = (404, "Not found")
+    METHOD_NOT_ALLOWED = (405, "Method not allowed")
     # 409: conflicts
     EMAIL_TAKEN = (409, "Email already registered")
     DUPLICATE_DOCUMENT = (409, "Duplicate document")
@@ -60,6 +61,7 @@ class ErrorCode(Enum):
     FILE_TOO_LARGE = (413, "File too large")
     QUOTA_EXCEEDED = (413, "Quota exceeded")
     UNSUPPORTED_MEDIA_TYPE = (415, "Unsupported media type")
+    INVALID_AUDIO = (422, "Invalid audio")
     QUESTION_EMPTY = (422, "Question is empty")
     QUESTION_TOO_LONG = (422, "Question too long")
     VALIDATION_FAILED = (422, "Request validation failed")
@@ -121,6 +123,7 @@ def problem_body(
     *,
     extra: dict[str, Any] | None = None,
     errors: list[dict[str, Any]] | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     return {
         "type": ERROR_TYPE_BASE + code.slug,
@@ -128,7 +131,7 @@ def problem_body(
         "status": code.status,
         "code": code.slug,
         "detail": detail,
-        "request_id": get_request_id(),
+        "request_id": request_id or get_request_id(),
         "extra": extra or {},
         "errors": errors or [],
     }
@@ -141,10 +144,11 @@ def problem_response(
     extra: dict[str, Any] | None = None,
     errors: list[dict[str, Any]] | None = None,
     headers: dict[str, str] | None = None,
+    request_id: str | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=code.status,
-        content=problem_body(code, detail, extra=extra, errors=errors),
+        content=problem_body(code, detail, extra=extra, errors=errors, request_id=request_id),
         media_type=PROBLEM_JSON,
         headers=headers,
     )
@@ -155,7 +159,7 @@ _HTTP_STATUS_TO_CODE: dict[int, ErrorCode] = {
     401: ErrorCode.UNAUTHORIZED,
     403: ErrorCode.ADMIN_REQUIRED,
     404: ErrorCode.NOT_FOUND,
-    405: ErrorCode.BAD_REQUEST,
+    405: ErrorCode.METHOD_NOT_ALLOWED,
     413: ErrorCode.FILE_TOO_LARGE,
     415: ErrorCode.UNSUPPORTED_MEDIA_TYPE,
     429: ErrorCode.RATE_LIMITED,
@@ -199,7 +203,13 @@ async def _http_exception_handler(request: Request, exc: Exception) -> JSONRespo
 async def _unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
     # The stack trace goes to the log only, never to the client.
     log.exception("unhandled_exception", exc_type=type(exc).__name__)
-    return problem_response(ErrorCode.INTERNAL_ERROR, "An internal error occurred.")
+    # This handler runs outside RequestContextMiddleware, whose context var is already reset, so read the
+    # id the middleware left on the ASGI scope.
+    request_id = request.scope.get("request_id") or get_request_id()
+    headers = {"X-Request-ID": request_id} if request_id else None
+    return problem_response(
+        ErrorCode.INTERNAL_ERROR, "An internal error occurred.", headers=headers, request_id=request_id
+    )
 
 
 def install_error_handlers(app: FastAPI) -> None:

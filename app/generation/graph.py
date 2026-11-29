@@ -1,13 +1,17 @@
 """The ask pipeline as a LangGraph `StateGraph` (blueprint §6).
 
-    guard_input → corpus_check → understand → retrieve → relevance_gate → generate ⇄ guard_output → finalize
-                       │              │                        │                         │
-                       └──────────────┴────────── refuse ──────┴─────────────────────────┘
+    guard_input → condense → corpus_check → understand → retrieve → relevance_gate → generate ⇄ guard_output
+                      │            │              │                  │                        │
+                      └────────────┴───── refuse ─┴──────────────────┴────────────────────────┘
 
 Conditional edges are the refusal paths (no_documents, off_topic, insufficient_context,
 guardrail_output). `guard_output` loops back to `generate` for the JSON repair retry and the single
 regeneration. An `AppError` raised inside a node (400 input guard, 503 LLM unavailable) is stored
 in the state, the graph ends, and the service re-raises it. Every node records its latency.
+
+`condense` (ADR 0002) rewrites a follow-up into a standalone question for understanding and retrieval;
+it makes no model call when the chat has no history. When the request carries an `EventSink`
+(`POST /ask/stream`), nodes also emit `status` events and `generate` streams `draft` text.
 """
 
 from __future__ import annotations
@@ -29,22 +33,37 @@ from app.core.eval_overrides import EvalOverrides
 from app.core.tenancy import TenantContext
 from app.db.models import Document
 from app.db.session import Database
-from app.generation.answer import AnswerCheck, CheckKind, VerifiedCitation, evaluate_answer
+from app.generation.answer import (
+    AnswerCheck,
+    CheckKind,
+    VerifiedCitation,
+    evaluate_answer,
+    extract_json_object,
+)
 from app.generation.prompts import (
     CANARY_TOKEN,
+    LANGUAGE_NAMES,
     ContextSource,
+    HistoryTurn,
     advice_retry_instruction,
     build_answer_messages,
+    build_condense_messages,
     build_repair_messages,
     build_system_prompt,
     citation_retry_instruction,
     language_retry_instruction,
     message,
 )
-from app.generation.query_understanding import QueryUnderstanding, detect_language, understand
+from app.generation.query_understanding import (
+    QueryUnderstanding,
+    condense_rejection,
+    detect_language,
+    understand,
+)
+from app.generation.streaming import EventSink, Stage, complete_with_drafts
 from app.guardrails.advice import Referral, match_emergency_referrals, match_referrals
 from app.guardrails.emergency import is_emergency
-from app.guardrails.input_guards import check_question
+from app.guardrails.input_guards import InputGuardResult, check_question, sanitize
 from app.guardrails.output_guards import DatedSource, advice_notices, dated_notices, emergency_notices
 from app.protocols import (
     Candidate,
@@ -57,11 +76,20 @@ from app.protocols import (
     Retriever,
     SearchFilters,
 )
-from app.schemas import AnswerLanguage, AskRequest, DocumentStatus, LanguageCode, Notice, RefusalReason
+from app.schemas import (
+    AnswerLanguage,
+    AskRequest,
+    DocumentStatus,
+    LanguageCode,
+    Notice,
+    NoticeCode,
+    RefusalReason,
+)
 
 log = structlog.get_logger(__name__)
 
 GENERATE_MAX_TOKENS = 1200
+CONDENSE_MAX_TOKENS = 200
 MAX_GENERATE_CALLS = 3  # first answer + one JSON repair + one regeneration
 SERVABLE_STATUSES = (
     DocumentStatus.READY.value,
@@ -84,6 +112,10 @@ class AskState(TypedDict, total=False):
     ctx: TenantContext
     request: AskRequest
     overrides: EvalOverrides | None  # eval-only (X-Eval-Config); None in normal serving
+    history: list[HistoryTurn]  # the last messages of the chat (ADR 0002); empty for a new chat
+    memories: list[str]  # the user's long-term memories, only when `use_memory`
+    sink: EventSink | None  # set by POST /ask/stream; None for plain /ask
+    precheck: InputGuardResult | None  # the input guard already ran before the stream opened
     # accumulated
     flags: Annotated[list[str], operator.add]
     timings: Annotated[dict[str, int], _sum_timings]
@@ -91,6 +123,9 @@ class AskState(TypedDict, total=False):
     # per node
     error: AppError | None
     question: str
+    search_question: str  # the standalone question retrieval and understanding see
+    standalone_question: str | None  # set only when it differs from `question`
+    condense_call: LLMResult | None
     guard_input: str
     emergency: bool
     understanding: QueryUnderstanding
@@ -105,6 +140,7 @@ class AskState(TypedDict, total=False):
     repair_used: bool
     regen_used: bool
     retry_mode: RetryMode | None
+    language_fallback: bool  # the served answer is not in the requested language
     check: AnswerCheck
     refuse: bool
     refusal_reason: RefusalReason | None
@@ -180,8 +216,16 @@ def build_graph(deps: PipelineDeps) -> Any:
 
     # ------------------------------------------------------------ nodes
 
+    def stage(state: AskState, name: Stage) -> None:
+        sink = state.get("sink")
+        if sink is not None:
+            sink.status(name)
+
+    def search_question(state: AskState) -> str:
+        return state.get("search_question") or state["question"]
+
     async def guard_input(state: AskState) -> dict[str, Any]:
-        result = await check_question(
+        result = state.get("precheck") or await check_question(
             state["request"].question, max_chars=settings.max_question_chars, classifier=deps.classifier
         )
         return {
@@ -189,6 +233,39 @@ def build_graph(deps: PipelineDeps) -> Any:
             "guard_input": result.status,
             "flags": list(result.flags),
             "emergency": is_emergency(result.text),
+        }
+
+    async def condense(state: AskState) -> dict[str, Any]:
+        """Follow-ups: the helper model rewrites the question into a standalone one (never fails the ask)."""
+        question = state["question"]
+        history = state.get("history") or []
+        if not history:
+            return {"search_question": question}
+        stage(state, "understanding")
+        try:
+            result = await deps.llm_hosted.complete(
+                build_condense_messages(question, history, state.get("memories") or []),
+                purpose="helper",
+                max_tokens=CONDENSE_MAX_TOKENS,
+            )
+        except Exception as exc:  # best effort: fall back to the raw question
+            log.warning("condense.failed", error=type(exc).__name__)
+            return {"search_question": question}
+        parsed = extract_json_object(result.text) or {}
+        raw = parsed.get("standalone_question")
+        text = " ".join(sanitize(raw)[0].split()) if isinstance(raw, str) else ""
+        if not text or len(text) > settings.max_question_chars:
+            log.warning("condense.unusable")
+            return {"search_question": question, "condense_call": result}
+        differs = " ".join(text.casefold().split()) != " ".join(question.casefold().split())
+        if differs and (why := condense_rejection(question, text, [t.content for t in history])):
+            # The model replaced something the user named, or imported a place from the memories.
+            log.warning("condense.rejected", reason=why)
+            return {"search_question": question, "condense_call": result}
+        return {
+            "search_question": text,
+            "standalone_question": text if differs else None,
+            "condense_call": result,
         }
 
     def emergency_for(state: AskState, language: LanguageCode) -> list[Notice]:
@@ -211,7 +288,14 @@ def build_graph(deps: PipelineDeps) -> Any:
         return {}
 
     async def understand_node(state: AskState) -> dict[str, Any]:
-        q = await understand(state["question"], deps.llm_hosted)
+        stage(state, "understanding")
+        # The language is the user's own (`question`), never the condensed rewrite's.
+        q = await understand(
+            search_question(state),
+            deps.llm_hosted,
+            state.get("memories") or [],
+            language_text=state["question"],
+        )
         update: dict[str, Any] = {
             "understanding": q,
             "answer_language": answer_language_for(state["request"], q.language),
@@ -223,6 +307,7 @@ def build_graph(deps: PipelineDeps) -> Any:
         return update
 
     async def retrieve(state: AskState) -> dict[str, Any]:
+        stage(state, "searching")
         ctx, request, q = state["ctx"], state["request"], state["understanding"]
         req_agencies = tuple(request.agencies) if request.agencies else None
         req_places = tuple(j.value for j in request.jurisdictions) if request.jurisdictions else None
@@ -235,7 +320,7 @@ def build_graph(deps: PipelineDeps) -> Any:
 
         async def run(agencies: tuple[str, ...] | None, places: tuple[str, ...] | None) -> RetrievalResult:
             query = RetrievalQuery(
-                variants=q.variants or (state["question"],),
+                variants=q.variants or (search_question(state),),
                 filters=SearchFilters(doc_ids=doc_ids, agencies=agencies, jurisdictions=places),
                 candidates_k=settings.candidates_k,
                 context_k=context_k,
@@ -257,10 +342,18 @@ def build_graph(deps: PipelineDeps) -> Any:
             ):
                 result, agencies = relaxed, req_agencies
                 flags.append("agency_filter_relaxed")
-        if not result.candidates and detected_places:
-            # Nothing at all in the detected province: fall back to every province (answered per province).
+        weak = not result.context or (
+            result.max_rerank is not None and result.max_rerank < settings.tau_refuse
+        )
+        if detected_places and (not result.candidates or weak):
+            # A detected (not requested) province can hide untagged documents, above all the user's
+            # own uploads (no jurisdiction unless set), and returns nothing in an uncovered province.
+            # Retry across every province and keep that result only if it is better.
             relaxed = await run(agencies, req_places)
-            if relaxed.candidates:
+            better = (relaxed.max_rerank or 0.0) > (result.max_rerank or 0.0) or (
+                relaxed.context and not result.context
+            )
+            if relaxed.candidates and (not result.candidates or better):
                 result, places = relaxed, req_places
                 flags.append("jurisdiction_filter_relaxed")
         return {
@@ -298,26 +391,65 @@ def build_graph(deps: PipelineDeps) -> Any:
         llm_used = update.get("llm_used") or state["llm_used"]
         llm = deps.llm_local if llm_used == "local" and deps.llm_local is not None else deps.llm_hosted
 
+        sink = state.get("sink")
+        if sink is not None:
+            if state.get("generate_calls", 0) > 0:
+                sink.draft_reset()  # a regeneration: the draft so far is withdrawn
+            sink.status("writing")
+        chat: dict[str, Any] = {
+            "history": state.get("history") or [],
+            "memories": state.get("memories") or [],
+        }
         mode = state.get("retry_mode")
-        base = state.get("base_messages") or build_answer_messages(state["question"], sources, language)
+        previous = state.get("check")
+
+        def with_language(instruction: str) -> str:
+            """A retry for another reason also says so when the last answer was in the wrong language."""
+            if previous is not None and not previous.language_ok:
+                return f"{instruction} {language_retry_instruction(language)}"
+            return instruction
+
+        base = state.get("base_messages") or build_answer_messages(
+            state["question"], sources, language, **chat
+        )
         if mode == "repair":
             messages = build_repair_messages(base, state.get("raw", ""))
         elif mode == "citations":
             messages = build_answer_messages(
-                state["question"], sources, language, extra_instruction=citation_retry_instruction()
+                state["question"],
+                sources,
+                language,
+                extra_instruction=with_language(citation_retry_instruction()),
+                **chat,
             )
         elif mode == "language":
             messages = build_answer_messages(
-                state["question"], sources, language, extra_instruction=language_retry_instruction(language)
+                state["question"],
+                sources,
+                language,
+                extra_instruction=language_retry_instruction(language),
+                **chat,
             )
         elif mode == "advice":
             messages = build_answer_messages(
-                state["question"], sources, language, extra_instruction=advice_retry_instruction()
+                state["question"],
+                sources,
+                language,
+                extra_instruction=with_language(advice_retry_instruction()),
+                **chat,
             )
         else:
             messages = base
         overrides = state.get("overrides")
-        if overrides and overrides.generation_model:  # eval-only: restrict the chain to that model
+        if sink is not None:
+            reply = await complete_with_drafts(
+                llm,
+                messages,
+                sink,
+                max_tokens=GENERATE_MAX_TOKENS,
+                model=overrides.generation_model if overrides and overrides.generation_model else None,
+            )
+        elif overrides and overrides.generation_model:  # eval-only: restrict the chain to that model
             reply = await llm.complete(
                 messages,
                 purpose="generate",
@@ -335,6 +467,7 @@ def build_graph(deps: PipelineDeps) -> Any:
         }
 
     async def guard_output(state: AskState) -> dict[str, Any]:
+        stage(state, "checking")
         ctx, result = state["ctx"], state["retrieval"]
         language = state["answer_language"]
         sources = {s.marker: s.text for s in context_sources(ctx, result.context)}
@@ -367,11 +500,19 @@ def build_graph(deps: PipelineDeps) -> Any:
             if check.verification is None or not check.verification.citations:
                 return update | refuse  # GO-2: still no valid citation
             # Some claims kept valid citations: serve them, with the unverifiable markers removed.
-            return update | {"guard_output": "repaired"}
+            return (
+                update
+                | {"guard_output": "repaired"}
+                | ({"language_fallback": True} if not check.language_ok else {})
+            )
         if check.kind is CheckKind.LANGUAGE and regen_left:
             return update | {"retry_mode": "language", "regen_used": True}
         if check.kind is CheckKind.DIRECTIVE_ADVICE and regen_left:
             return update | {"retry_mode": "advice", "regen_used": True}
+        if (
+            not check.language_ok
+        ):  # no regeneration left: serve it, but never label it with the wrong language
+            update |= {"language_fallback": True}
         retried = state.get("generate_calls", 0) > 1
         changed = "secret_redacted" in check.flags or "uncited_marker" in check.flags
         return update | {"guard_output": "repaired" if retried or changed else "passed"}
@@ -382,7 +523,21 @@ def build_graph(deps: PipelineDeps) -> Any:
         citations = check.verification.citations if check.verification else ()
         context = state["retrieval"].context
         cited = [context[int(c.marker[1:]) - 1] for c in citations]
+        wanted = language
+        if state.get("language_fallback"):
+            language = detect_language(check.answer)  # label the answer with the language it is in
         notices = emergency_for(state, language)
+        if language is not wanted:
+            names = LANGUAGE_NAMES[language]
+            notices.insert(
+                0,
+                Notice(
+                    code=NoticeCode.LANGUAGE_FALLBACK,
+                    message=message(
+                        "language_fallback", language, actual=names[language], wanted=names[wanted]
+                    ),
+                ),
+            )
         if q.advice_request and settings.advice_guard:
             topics = {c.point.payload.topic or "" for c in cited}
             places = {j.value for j in q.jurisdictions} | {c.point.payload.jurisdiction or "" for c in cited}
@@ -411,6 +566,7 @@ def build_graph(deps: PipelineDeps) -> Any:
             "unanswered_parts": list(check.unanswered_parts),
             "refusal_reason": None,
             "notices": notices,
+            "answer_language": language,
             "guard_output": state.get("guard_output", "passed"),
         }
 
@@ -451,6 +607,7 @@ def build_graph(deps: PipelineDeps) -> Any:
     graph = StateGraph(AskState)
     nodes: Mapping[str, Node] = {
         "guard_input": guard_input,
+        "condense": condense,
         "corpus_check": corpus_check,
         "understand": understand_node,
         "retrieve": retrieve,
@@ -464,7 +621,8 @@ def build_graph(deps: PipelineDeps) -> Any:
         graph.add_node(name, _timed(name, fn))
 
     graph.add_edge(START, "guard_input")
-    graph.add_conditional_edges("guard_input", after("corpus_check"), ["corpus_check", "refuse", END])
+    graph.add_conditional_edges("guard_input", after("condense"), ["condense", "refuse", END])
+    graph.add_conditional_edges("condense", after("corpus_check"), ["corpus_check", "refuse", END])
     graph.add_conditional_edges("corpus_check", after("understand"), ["understand", "refuse", END])
     graph.add_conditional_edges("understand", after("retrieve"), ["retrieve", "refuse", END])
     graph.add_conditional_edges("retrieve", after("relevance_gate"), ["relevance_gate", "refuse", END])
