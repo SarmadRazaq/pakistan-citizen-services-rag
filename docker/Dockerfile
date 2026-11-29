@@ -14,6 +14,10 @@ RUN apt-get update \
 
 RUN useradd --create-home --uid 10001 app
 WORKDIR /srv
+# Writable by the non-root user: the Hugging Face cache (HF_HOME), where the tokenizer is baked below, and
+# /data, the database and uploads volume in docker-compose.yml. A new named volume takes the ownership of the
+# image directory it is mounted over, so without this the API cannot create its SQLite file.
+RUN mkdir -p "$HF_HOME" /data && chown app:app "$HF_HOME" /data
 
 COPY requirements.txt .
 RUN pip install -r requirements.txt

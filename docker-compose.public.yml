@@ -1,0 +1,44 @@
+# Public single-server deployment (docs/DEPLOY.md "Deploy on AWS"). Use together with docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.public.yml --profile api up -d --build
+#
+# Adds Caddy as the only public entry point (ports 80 and 443, automatic HTTPS) and fixes the network
+# range, so the API can trust X-Forwarded-For from the containers in front of it and its per-IP rate
+# limits see each visitor instead of the web container.
+
+services:
+  caddy:
+    image: caddy:2.10.0-alpine
+    profiles: ["api"]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env, e.g. citizen-rag.duckdns.org}
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    environment:
+      # Only Caddy and the web container reach the API, both on this private network.
+      FORWARDED_ALLOW_IPS: ${COMPOSE_SUBNET:-192.168.250.0/24}
+    volumes:
+      # The Evaluation page reads saved runs from here (gitignored; copy them up, docs/DEPLOY.md).
+      - ./evals/results:/srv/evals/results:ro
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${COMPOSE_SUBNET:-192.168.250.0/24}
+
+volumes:
+  caddy_data:
+  caddy_config:

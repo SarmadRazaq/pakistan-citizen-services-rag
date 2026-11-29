@@ -24,6 +24,9 @@ COPY --from=build --chown=node:node /app/.next/static ./.next/static
 RUN mkdir -p public && chown node:node public
 USER node
 EXPOSE 3000
+# Not "/": a page visit without a cookie creates a guest account (src/proxy.ts), so probing "/" every 30 s
+# would create about 2,880 guest accounts a day. /api/health/live creates nothing and also proves this
+# server can reach the API.
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:3000/api/health/live >/dev/null || exit 1
 CMD ["node", "server.js"]

@@ -3,7 +3,7 @@
 // backend is down the page still renders and the API calls show the usual errors.
 import { NextResponse, type NextRequest } from "next/server";
 
-import { SESSION_COOKIE, mintGuest, sessionCookieOptions } from "@/lib/server/backend";
+import { SESSION_COOKIE, clientAddressHeaders, mintGuest, sessionCookieOptions } from "@/lib/server/backend";
 
 export async function proxy(request: NextRequest) {
   if (process.env.NEXT_PUBLIC_USE_MOCKS === "1" || request.cookies.has(SESSION_COOKIE)) {
@@ -13,7 +13,7 @@ export async function proxy(request: NextRequest) {
   const purpose = request.headers.get("next-router-prefetch") ?? request.headers.get("purpose");
   if (request.method !== "GET" || purpose) return NextResponse.next();
 
-  const guest = await mintGuest();
+  const guest = await mintGuest(undefined, clientAddressHeaders(request));
   if (!guest) return NextResponse.next();
 
   // Make the cookie visible to this very request (server components read it via cookies()) ...

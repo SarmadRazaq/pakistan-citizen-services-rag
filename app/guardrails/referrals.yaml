@@ -11,8 +11,9 @@
 #     legal_advice. A legal_advice entry is the fallback when no topic entry matches.
 #   - Contacts here are public organisational lines, never personal numbers.
 #
-# Status: DRAFT (22 Nov 2026). Values marked "from source check" were seen on the official page
-# during the read-only check; the others are placeholders to fill and verify.
+# Status: VERIFIED 29 Nov 2026. Each contact below was read on its source_url, an official page of the
+# office, in a browser (an AI-assisted check done at the student's request). The comment on each entry
+# quotes what the page says. Re-open the links before relying on them: numbers and pages change.
 
 version: 1
 entries:
@@ -20,63 +21,66 @@ entries:
     topics: [complaints]
     jurisdiction: federal
     name: "Wafaqi Mohtasib (Federal Ombudsman) Secretariat"
-    contact: "1055"   # from source check: the 'Download Complaint Form' page
+    contact: "1055"   # page: "Phone No. (051) 9213886, Help Line: 1055"
     source_url: "https://mohtasib.gov.pk/Detail/MWU4ZTkwZDMtY2NiOS00ZTZiLWE5MmQtOGNhODQwODliYTFh"
-    verified: false
+    verified: true
 
   - id: mohr_helpline
     topics: [rights]
     triggers: [legal_advice]
     jurisdiction: federal
-    name: "Ministry of Human Rights — free legal advice helpline"
-    contact: "1099"   # from source check; the site shows conflicting operating hours
+    name: "Ministry of Human Rights: free legal advice helpline"
+    contact: "1099"   # page: "Toll-Free Helpline 1099", "Helpline for Legal Advice on Human Rights Violations"
     source_url: "https://mohr.gov.pk/Detail/YWRiYjU0NzktMGE2Zi00NDYyLTljNzktMTA2N2M2MjBlZWZl"
-    verified: false
+    verified: true
 
   - id: nadra_helpline
     topics: [identity]
     jurisdiction: federal
-    name: "NADRA helpline"
-    contact: ""       # TODO: copy from nadra.gov.pk contact page
-    source_url: "https://www.nadra.gov.pk/"
-    verified: false
+    name: "NADRA call center"
+    contact: "1777"   # page: "contact NADRA's 24/7 Call Center at 1777"
+    source_url: "https://www.nadra.gov.pk/customer-support"
+    verified: true
 
   - id: dgip_helpline
     topics: [passport]
     jurisdiction: federal
-    name: "Directorate General of Immigration & Passports"
-    contact: ""       # TODO: copy from dgip.gov.pk contact page
-    source_url: "https://dgip.gov.pk/"
-    verified: false
+    name: "Directorate General of Immigration & Passports helpline"
+    contact: "051-111-344-777 (from abroad: +92-51-111-344-777)"   # page: "Helpline 051-111-344-777"
+    source_url: "https://dgip.gov.pk/contactus/contact.php"
+    verified: true
 
   - id: fbr_helpline
     topics: [tax]
     jurisdiction: federal
     name: "FBR taxpayer helpline"
-    contact: ""       # TODO: copy from fbr.gov.pk contact page
-    source_url: "https://fbr.gov.pk/"
-    verified: false
+    contact: "+92 51 111 772 772 (Monday to Friday), helpline@fbr.gov.pk"   # page: "Telephone: +92 51 111 772 772 - (Monday to Friday - 8:00 am to 11:30 pm)"
+    source_url: "https://www.fbr.gov.pk/ask-fbr/173354"
+    verified: true
 
   - id: punjab_consumer
     topics: [consumer_protection]
     jurisdiction: punjab
     name: "Directorate of Consumer Protection Council, Punjab"
-    contact: ""       # TODO: copy from consumerservice.punjab.gov.pk
+    # The site lists no phone number; its official channel is the online complaint form ("Register Complaint").
+    contact: "Online complaint form: https://consumerservice.punjab.gov.pk/complaint/register"
     source_url: "https://consumerservice.punjab.gov.pk/"
-    verified: false
+    verified: true
 
   - id: emergency_police
     triggers: [emergency]
     jurisdiction: federal
     name: "Police emergency"
-    contact: "15"     # TODO: verify on an official page before enabling
-    source_url: ""
-    verified: false
+    contact: "15"     # page (Islamabad Capital Territory Police): "Emergency: 15"; 15 is the police emergency number nationwide
+    source_url: "https://islamabadpolice.gov.pk/"
+    verified: true
 
   - id: emergency_rescue
     triggers: [emergency]
     jurisdiction: federal
-    name: "Rescue / ambulance"
-    contact: "1122"   # TODO: verify coverage per province on an official page before enabling
-    source_url: ""
-    verified: false
+    name: "Rescue 1122 (ambulance, fire and rescue)"
+    # page: "Emergency Services Department (Rescue 1122)", the Punjab Emergency Service. Other provinces run
+    # their own Rescue 1122 services on the same number, so the entry stays federal (shown everywhere).
+    contact: "1122"
+    source_url: "https://www.rescue.gov.pk/"
+    verified: true

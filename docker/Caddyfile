@@ -1,0 +1,26 @@
+# Public entry point (docs/DEPLOY.md "Deploy on AWS"). One HTTPS origin for the whole service:
+#   /docs, /redoc, /openapi.json, /health/*   -> the API (Swagger UI and health checks)
+#   everything else (the web app and /api/*)   -> the Next.js server, which calls the API itself
+#
+# SITE_ADDRESS is the public hostname, e.g. citizen-rag.duckdns.org. Caddy gets and renews a Let's Encrypt
+# certificate for it automatically (ports 80 and 443 must be open). For a local test use "localhost": Caddy
+# then uses its own internal certificate authority.
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	@api path /docs /docs/* /redoc /openapi.json /health/*
+	handle @api {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
