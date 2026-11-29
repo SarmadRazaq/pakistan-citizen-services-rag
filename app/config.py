@@ -128,8 +128,21 @@ class Settings(BaseSettings):
     context_k: int = 5
     tau_keep: float = 0.2
     tau_refuse: float = 0.2  # tuned on the dev split, 27 Nov (EVAL.md "Threshold tuning")
+    # Dense safety net: the cross-encoder sometimes demotes the right chunk (tables, paraphrases) that
+    # dense search ranks first, so a strong dense match also keeps a chunk and keeps the gate open.
+    dense_keep_k: int = 2  # extra context chunks chosen by dense similarity (0 disables)
+    tau_keep_dense: float = 0.60
+    tau_refuse_dense: float = 0.60  # refuse only when the rerank AND the dense signal are both weak
+    max_context_per_document: int = 2  # per-document cap while other chunks above tau_keep remain (0 = off)
+    table_sibling_context: bool = True  # a table chunk in the context pulls in its adjacent table chunk
+    rerank_table_aware: bool = True  # linearise Markdown tables in the passage the reranker reads
+    rerank_passage_max_chars: int = 3000  # truncation for table-aware passages (reranker max_length 1024)
+    generator_table_linearise: bool = True  # the generator reads table chunks as "Header: value" rows
     dedupe_cosine: float = 0.95
     quote_match_min: int = 90
+    # Coverage pass: an uncited, high-scoring source from another file triggers one regeneration.
+    coverage_check: bool = True
+    coverage_min_rerank: float = 0.8
 
     # --- Limits ---
     max_upload_mb: int = 50

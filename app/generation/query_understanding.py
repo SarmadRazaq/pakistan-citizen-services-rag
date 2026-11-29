@@ -32,7 +32,7 @@ from app.schemas import Jurisdiction, LanguageCode
 
 log = structlog.get_logger(__name__)
 
-HELPER_MAX_TOKENS = 400
+HELPER_MAX_TOKENS = 500
 MAX_SUB_QUERIES = 3
 
 # ---------------------------------------------------------------- language detection
@@ -367,6 +367,7 @@ class HelperOutput(BaseModel):
 
     english_query: str | None = None
     urdu_query: str | None = None
+    general_query: str | None = None
     sub_queries: list[str] = Field(default_factory=list)
     agencies: list[str] = Field(default_factory=list)
     jurisdictions: list[str] = Field(default_factory=list)
@@ -386,7 +387,7 @@ class HelperOutput(BaseModel):
             return [str(v) for v in value if isinstance(v, str | int | float) and str(v).strip()]
         return []
 
-    @field_validator("english_query", "urdu_query", mode="before")
+    @field_validator("english_query", "urdu_query", "general_query", mode="before")
     @classmethod
     def _as_text(cls, value: object) -> str | None:
         return value.strip() or None if isinstance(value, str) else None
@@ -405,6 +406,7 @@ class QueryUnderstanding:
     language: LanguageCode
     english_query: str | None = None
     urdu_query: str | None = None
+    general_query: str | None = None  # advice requests: the general rule, without the personal framing
     sub_queries: tuple[str, ...] = ()
     agencies: tuple[str, ...] = ()
     jurisdictions: tuple[Jurisdiction, ...] = ()
@@ -436,6 +438,7 @@ def build_variants(
     urdu: str | None,
     sub_queries: tuple[str, ...],
     users_own: str | None = None,
+    general: str | None = None,
 ) -> tuple[str, ...]:
     """Question + English + Urdu-script variants, plus sub-queries when the question was decomposed.
 
@@ -443,9 +446,14 @@ def build_variants(
     second: the retriever reranks only the first 3 variants, and a rewrite must not be able to push
     the user's own words out. The Urdu-script variant is what falls off that cut when all differ;
     the English query (which carries the official terms) stays third.
+
+    For an advice request `general` is the general rule without the personal framing ("what is the
+    surcharge for late filing?" instead of "should I appeal?"). The personal question retrieves
+    only the sections about the user's own situation, so the general query is always within the
+    first 3: it goes right after the user's own words, ahead of the English translation.
     """
     extra = sub_queries if len(sub_queries) > 1 else ()
-    return _dedupe([original, users_own or "", english or "", urdu or "", *extra])
+    return _dedupe([original, users_own or "", general or "", english or "", urdu or "", *extra])
 
 
 def _parse_helper(text: str) -> HelperOutput | None:
@@ -521,21 +529,31 @@ async def understand(
     agencies = tuple(dict.fromkeys([*code_agencies, *model_agencies]))
     flags = ("injection_suspect",) if parsed.injection_suspect else ()
     english_query = add_official_terms(parsed.english_query, question)
+    advice_request = parsed.advice_request or code_advice
+    general_query = add_official_terms(parsed.general_query, question) if advice_request else None
     return QueryUnderstanding(
         original=question,
         language=language,
         unsupported_language=unsupported,
         english_query=english_query,
         urdu_query=parsed.urdu_query,
+        general_query=general_query,
         sub_queries=sub_queries,
         agencies=agencies,
         jurisdictions=jurisdictions,
-        advice_request=parsed.advice_request or code_advice,
+        advice_request=advice_request,
         off_topic=parsed.off_topic,
         injection_suspect=parsed.injection_suspect,
         emergency=parsed.emergency or code_emergency,
         helper_ok=True,
         flags=flags,
         usage=usage,
-        variants=build_variants(question, english_query, parsed.urdu_query, sub_queries, users_own=own_text),
+        variants=build_variants(
+            question,
+            english_query,
+            parsed.urdu_query,
+            sub_queries,
+            users_own=own_text,
+            general=general_query,
+        ),
     )

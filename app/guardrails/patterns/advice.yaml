@@ -68,3 +68,15 @@ directive:
     lang: ur
     regex: >-
       (?:آپ|تم)\s+کو\s+(?:\S+\s+){0,4}?چاہی[ےئ]
+  - id: en_you_can_appeal
+    lang: en
+    regex: >-
+      \byou\s+(?:can|may)\s+(?:file\s+an?\s+)?(?:appeal|challenge)\b
+  - id: ru_aap_appeal_kar_sakte
+    lang: roman_ur
+    regex: >-
+      \b(?:aap|ap)\s+(?:appeal|apeel|case)\s+(?:kar|file\s+kar)\s+(?:sakte|sakti|saktay)\b
+  - id: ur_aap_appeal_kar_sakte
+    lang: ur
+    regex: >-
+      آپ\s+اپیل\s+(?:کر|دائر\s+کر)\s+سکت

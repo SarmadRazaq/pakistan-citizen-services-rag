@@ -46,12 +46,15 @@ from app.generation.prompts import (
     ContextSource,
     HistoryTurn,
     advice_retry_instruction,
+    advice_scope_instruction,
     build_answer_messages,
     build_condense_messages,
     build_repair_messages,
     build_system_prompt,
     citation_retry_instruction,
+    coverage_retry_instruction,
     language_retry_instruction,
+    mark_superseded,
     message,
 )
 from app.generation.query_understanding import (
@@ -76,6 +79,7 @@ from app.protocols import (
     Retriever,
     SearchFilters,
 )
+from app.retrieval.passages import table_passage
 from app.schemas import (
     AnswerLanguage,
     AskRequest,
@@ -97,7 +101,8 @@ SERVABLE_STATUSES = (
     DocumentStatus.UPDATING.value,
 )
 
-RetryMode = Literal["repair", "citations", "language", "advice"]
+RetryMode = Literal["repair", "citations", "language", "advice", "coverage"]
+COVERAGE_MAX_SOURCES = 3
 
 
 def _sum_timings(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
@@ -142,6 +147,9 @@ class AskState(TypedDict, total=False):
     retry_mode: RetryMode | None
     language_fallback: bool  # the served answer is not in the requested language
     check: AnswerCheck
+    partial_check: AnswerCheck  # a partly supported answer kept while it is regenerated
+    coverage_base: AnswerCheck  # the passed answer served if the coverage regeneration is no better
+    coverage_markers: list[str]  # uncited sources the coverage regeneration names
     refuse: bool
     refusal_reason: RefusalReason | None
     guard_output: Literal["passed", "repaired", "refused"]
@@ -187,24 +195,48 @@ def answer_language_for(request: AskRequest, question_language: LanguageCode) ->
     return LanguageCode(request.answer_language.value)
 
 
-def context_sources(ctx: TenantContext, context: tuple[Candidate, ...]) -> list[ContextSource]:
-    """S{i} ↔ context[i-1], by construction."""
+def context_sources(
+    ctx: TenantContext, context: tuple[Candidate, ...], *, linearise_tables: bool = True
+) -> list[ContextSource]:
+    """S{i} ↔ context[i-1], by construction. A table chunk is shown to the model (and its quotes are
+    verified) as `Header: value` rows, so a column heading stays attached to its value."""
     sources = []
     for i, cand in enumerate(context, start=1):
         p = cand.point.payload
         sources.append(
             ContextSource(
                 marker=f"S{i}",
-                text=p.text,
+                text=table_passage(p) if linearise_tables and p.is_table else p.text,
                 scope="public" if cand.point.owner_id == ctx.public_owner_id else "private",
                 agency=p.agency,
                 jurisdiction=p.jurisdiction,
                 date=p.effective_date.isoformat() if p.effective_date else None,
                 file=p.file_name,
                 page=p.page_start,
+                topic=p.topic,
             )
         )
-    return sources
+    return mark_superseded(sources)
+
+
+def coverage_gaps(
+    sources: list[ContextSource],
+    context: tuple[Candidate, ...],
+    check: AnswerCheck,
+    min_rerank: float,
+) -> list[str]:
+    """Markers of high-scoring, current sources from files the answer did not cite at all (at most 3):
+    the answer may have used one page and missed a different or wider rule on another."""
+    cited = {c.marker for c in check.verification.citations} if check.verification else set()
+    cited_files = {s.file for s in sources if s.marker in cited}
+    gaps = []
+    for src, cand in zip(sources, context, strict=True):
+        if src.marker in cited or src.status or src.file in cited_files:
+            continue
+        if cand.rerank_score is None or cand.rerank_score < min_rerank:
+            continue
+        gaps.append(src.marker)
+    return gaps[:COVERAGE_MAX_SOURCES]
 
 
 def has_private(ctx: TenantContext, context: tuple[Candidate, ...]) -> bool:
@@ -331,9 +363,7 @@ def build_graph(deps: PipelineDeps) -> Any:
         agencies, places = req_agencies or detected_agencies, req_places or detected_places
         result = await run(agencies, places)
         flags: list[str] = []
-        weak = not result.context or (
-            result.max_rerank is not None and result.max_rerank < settings.tau_refuse
-        )
+        weak = result.insufficient(settings.tau_refuse, settings.tau_refuse_dense)
         if weak and detected_agencies:
             # A detected (not requested) agency filter can hide untagged documents: retry without it.
             relaxed = await run(req_agencies, places)
@@ -342,9 +372,7 @@ def build_graph(deps: PipelineDeps) -> Any:
             ):
                 result, agencies = relaxed, req_agencies
                 flags.append("agency_filter_relaxed")
-        weak = not result.context or (
-            result.max_rerank is not None and result.max_rerank < settings.tau_refuse
-        )
+        weak = result.insufficient(settings.tau_refuse, settings.tau_refuse_dense)
         if detected_places and (not result.candidates or weak):
             # A detected (not requested) province can hide untagged documents, above all the user's
             # own uploads (no jurisdiction unless set), and returns nothing in an uncovered province.
@@ -364,15 +392,14 @@ def build_graph(deps: PipelineDeps) -> Any:
 
     async def relevance_gate(state: AskState) -> dict[str, Any]:
         result = state["retrieval"]
-        below = result.max_rerank is not None and result.max_rerank < settings.tau_refuse
-        if not result.context or below:
+        if result.insufficient(settings.tau_refuse, settings.tau_refuse_dense):
             return {"refuse": True, "refusal_reason": RefusalReason.INSUFFICIENT_CONTEXT}
         return {}
 
     async def generate(state: AskState) -> dict[str, Any]:
         ctx, result = state["ctx"], state["retrieval"]
         language = state["answer_language"]
-        sources = context_sources(ctx, result.context)
+        sources = context_sources(ctx, result.context, linearise_tables=settings.generator_table_linearise)
         update: dict[str, Any] = {}
         if "llm_used" not in state:
             private = has_private(ctx, result.context)
@@ -409,8 +436,17 @@ def build_graph(deps: PipelineDeps) -> Any:
                 return f"{instruction} {language_retry_instruction(language)}"
             return instruction
 
+        understanding = state["understanding"]
+        scope = (
+            advice_scope_instruction(understanding.general_query) if understanding.advice_request else None
+        )
+
+        def joined(instruction: str | None = None) -> str | None:
+            parts = [p for p in (scope, instruction) if p]
+            return " ".join(parts) or None
+
         base = state.get("base_messages") or build_answer_messages(
-            state["question"], sources, language, **chat
+            state["question"], sources, language, extra_instruction=joined(), **chat
         )
         if mode == "repair":
             messages = build_repair_messages(base, state.get("raw", ""))
@@ -419,7 +455,16 @@ def build_graph(deps: PipelineDeps) -> Any:
                 state["question"],
                 sources,
                 language,
-                extra_instruction=with_language(citation_retry_instruction()),
+                extra_instruction=joined(
+                    with_language(
+                        citation_retry_instruction(
+                            previous.verification.failed if previous and previous.verification else (),
+                            previous.verification.uncited_markers
+                            if previous and previous.verification
+                            else (),
+                        )
+                    )
+                ),
                 **chat,
             )
         elif mode == "language":
@@ -427,7 +472,7 @@ def build_graph(deps: PipelineDeps) -> Any:
                 state["question"],
                 sources,
                 language,
-                extra_instruction=language_retry_instruction(language),
+                extra_instruction=joined(language_retry_instruction(language)),
                 **chat,
             )
         elif mode == "advice":
@@ -435,7 +480,17 @@ def build_graph(deps: PipelineDeps) -> Any:
                 state["question"],
                 sources,
                 language,
-                extra_instruction=with_language(advice_retry_instruction()),
+                extra_instruction=joined(with_language(advice_retry_instruction())),
+                **chat,
+            )
+        elif mode == "coverage":
+            messages = build_answer_messages(
+                state["question"],
+                sources,
+                language,
+                extra_instruction=joined(
+                    with_language(coverage_retry_instruction(state.get("coverage_markers") or []))
+                ),
                 **chat,
             )
         else:
@@ -466,11 +521,37 @@ def build_graph(deps: PipelineDeps) -> Any:
             "retry_mode": None,
         }
 
+    def coverage_outcome(
+        state: AskState, check: AnswerCheck, base: AnswerCheck, update: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The coverage regeneration never refuses: serve it when it is as good as the passed first
+        answer (OK, or supported with at least as many verified citations), else serve the first."""
+        n = len(check.verification.citations) if check.verification else 0
+        n_base = len(base.verification.citations) if base.verification else 0
+        if check.kind is CheckKind.OK:
+            served = update | {"guard_output": "repaired", "flags": [*check.flags, "coverage_checked"]}
+            return served | ({"language_fallback": True} if not check.language_ok else {})
+        if check.kind is CheckKind.CITATIONS and check.supported and n >= n_base:
+            flags = [*check.flags, "coverage_checked"] + (["answer_trimmed"] if check.trimmed else [])
+            return {"check": check, "flags": flags, "guard_output": "repaired"} | (
+                {"language_fallback": True} if not check.language_ok else {}
+            )
+        retried = state.get("generate_calls", 0) - 1 > 1
+        changed = "secret_redacted" in base.flags or "uncited_marker" in base.flags
+        return {
+            "check": base,
+            "flags": [*base.flags, "coverage_checked"],
+            "guard_output": "repaired" if retried or changed else "passed",
+        }
+
     async def guard_output(state: AskState) -> dict[str, Any]:
         stage(state, "checking")
         ctx, result = state["ctx"], state["retrieval"]
         language = state["answer_language"]
-        sources = {s.marker: s.text for s in context_sources(ctx, result.context)}
+        all_sources = context_sources(
+            ctx, result.context, linearise_tables=settings.generator_table_linearise
+        )
+        sources = {s.marker: s.text for s in all_sources}
         check = evaluate_answer(
             state["raw"],
             sources,
@@ -485,26 +566,52 @@ def build_graph(deps: PipelineDeps) -> Any:
         regen_left = calls_left and not state.get("regen_used", False)
         refuse = {"refuse": True, "refusal_reason": RefusalReason.GUARDRAIL_OUTPUT, "guard_output": "refused"}
 
+        coverage_base = state.get("coverage_base")
+        if coverage_base is not None:
+            return coverage_outcome(state, check, coverage_base, update)
         if check.kind is CheckKind.LEAK:
             log.warning("security.output_leak_blocked", kind=check.leak, request_id=ctx.request_id)
             return update | refuse
+        partial = state.get("partial_check")
+
+        def serve_trimmed(served: AnswerCheck) -> dict[str, Any]:
+            """Serve the sentences the verified citations support; the rest was dropped (never uncited)."""
+            flags = list(served.flags) + (["answer_trimmed"] if served.trimmed else [])
+            return {"check": served, "flags": flags, "guard_output": "repaired"} | (
+                {"language_fallback": True} if not served.language_ok else {}
+            )
+
         if check.kind is CheckKind.MALFORMED:
             if calls_left and not state.get("repair_used", False):
                 return update | {"retry_mode": "repair", "repair_used": True}
+            if partial is not None:  # the regeneration failed: keep what the first answer proved
+                return serve_trimmed(partial)
             return update | refuse
         if check.kind is CheckKind.UNANSWERABLE:
             return update | {"refuse": True, "refusal_reason": RefusalReason.INSUFFICIENT_CONTEXT}
         if check.kind is CheckKind.CITATIONS:
             if regen_left:
-                return update | {"retry_mode": "citations", "regen_used": True}
-            if check.verification is None or not check.verification.citations:
-                return update | refuse  # GO-2: still no valid citation
-            # Some claims kept valid citations: serve them, with the unverifiable markers removed.
-            return (
-                update
-                | {"guard_output": "repaired"}
-                | ({"language_fallback": True} if not check.language_ok else {})
-            )
+                # Regenerate once, naming the quotes that failed; keep what is proven so far as a fallback.
+                keep = {"partial_check": check} if check.supported else {}
+                return update | keep | {"retry_mode": "citations", "regen_used": True}
+            if partial is not None and (
+                not check.supported
+                or len(check.verification.citations if check.verification else ())
+                < len(partial.verification.citations if partial.verification else ())
+            ):
+                check = partial  # the regeneration proved less than the first answer did
+            if not check.supported:
+                return update | refuse  # GO-2: nothing supported remains
+            return serve_trimmed(check)
+        if check.kind is CheckKind.OK and regen_left and settings.coverage_check:
+            gaps = coverage_gaps(all_sources, result.context, check, settings.coverage_min_rerank)
+            if gaps:
+                return update | {
+                    "retry_mode": "coverage",
+                    "regen_used": True,
+                    "coverage_base": check,
+                    "coverage_markers": gaps,
+                }
         if check.kind is CheckKind.LANGUAGE and regen_left:
             return update | {"retry_mode": "language", "regen_used": True}
         if check.kind is CheckKind.DIRECTIVE_ADVICE and regen_left:

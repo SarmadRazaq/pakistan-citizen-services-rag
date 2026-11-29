@@ -1340,6 +1340,11 @@ export interface components {
             chunks_used: number;
             /** Threshold */
             threshold: number;
+            /**
+             * Threshold Dense
+             * @description Dense-similarity refusal threshold; refusal needs both signals weak.
+             */
+            threshold_dense?: number | null;
             /** Chunks */
             chunks: components["schemas"]["RetrievedChunk"][];
         };
@@ -1396,6 +1401,11 @@ export interface components {
              * @default false
              */
             used_in_context: boolean;
+            /**
+             * Kept By
+             * @description Why a context chunk was included (null when not in the context).
+             */
+            kept_by?: ("rerank" | "dense" | "table_sibling") | null;
             /**
              * Cited
              * @default false

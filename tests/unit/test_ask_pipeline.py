@@ -839,3 +839,64 @@ async def test_supported_languages_have_no_unsupported_notice(question: str) -> 
     res = await world.service.ask(user(), AskRequest(question=question, answer_language="en"))
     assert NoticeCode.UNSUPPORTED_LANGUAGE not in {n.code for n in res.notices}
     assert res.language.question in {LanguageCode.UR, LanguageCode.ROMAN_UR}
+
+
+# ---------------------------------------------------------------- partial support, amendments, supersession
+
+TWO_FACTS = "The urgent passport fee is Rs 9,000 [S1]. The renewal takes five days [S2]."
+FORGED_S2 = ("S2", "renewal is finished within five days at the centre")
+
+
+async def test_partly_supported_answer_keeps_the_supported_sentence_and_flags_the_trim() -> None:
+    reply = answer_reply(TWO_FACTS, [("S1", GOOD_QUOTE), FORGED_S2])
+    world = await make_world(hosted=[helper_reply(), reply, reply])
+    await add_doc(world, "d_pass", PASSPORT_TEXT, agency="DGIP", jurisdiction="federal")
+    await add_doc(world, "d_cnic", CNIC_TEXT, agency="NADRA")
+
+    res = await world.service.ask(user(), AskRequest(question="What is the urgent passport fee?"))
+
+    assert res.answerable is True and res.guardrails.output == "repaired"
+    assert res.answer == "The urgent passport fee is Rs 9,000 [S1]."
+    assert [c.marker for c in res.citations] == ["S1"]
+    assert "answer_trimmed" in res.guardrails.flags
+    retry = generate_calls(world.hosted)[1][-1].content
+    assert "NOT found" in retry and "renewal is finished within five days" in retry
+
+
+async def test_regeneration_that_proves_less_falls_back_to_the_first_partial_answer() -> None:
+    first = answer_reply(TWO_FACTS, [("S1", GOOD_QUOTE), FORGED_S2])
+    worse = answer_reply("The fee is Rs 9,000 [S1].", [("S1", "a quote that is not in the source")])
+    world = await make_world(hosted=[helper_reply(), first, worse])
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    await add_doc(world, "d_cnic", CNIC_TEXT)
+
+    res = await world.service.ask(user(), AskRequest(question="What is the urgent passport fee?"))
+
+    assert res.answerable is True and res.answer == "The urgent passport fee is Rs 9,000 [S1]."
+    assert "answer_trimmed" in res.guardrails.flags
+
+
+async def test_nothing_supported_is_still_a_refusal_and_never_an_uncited_sentence() -> None:
+    reply = answer_reply(TWO_FACTS, [FORGED_S2])
+    world = await make_world(hosted=[helper_reply(), reply, reply])
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    await add_doc(world, "d_cnic", CNIC_TEXT)
+
+    res = await world.service.ask(user(), AskRequest(question="What is the urgent passport fee?"))
+
+    assert res.answerable is False and res.refusal_reason is RefusalReason.GUARDRAIL_OUTPUT
+    assert res.guardrails.output == "refused" and "answer_trimmed" not in res.guardrails.flags
+
+
+async def test_older_public_document_is_labelled_superseded_in_the_prompt() -> None:
+    world = await make_world(hosted=[helper_reply(), answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)])])
+    kw = {"agency": "DGIP", "jurisdiction": "federal", "topic": "passport"}
+    await add_doc(world, "d_old", PASSPORT_TEXT, effective_date=date(2015, 3, 18), **kw)
+    newer_text = PASSPORT_TEXT + " Consolidated to 2023."
+    await add_doc(world, "d_new", newer_text, effective_date=date(2023, 8, 11), **kw)
+
+    await world.service.ask(user(), AskRequest(question="What is the urgent passport fee?"))
+
+    prompt = generate_calls(world.hosted)[0][-1].content
+    assert prompt.count("superseded by") == 1
+    assert "dated 2023-08-11" in prompt and 'date="2015-03-18"' in prompt

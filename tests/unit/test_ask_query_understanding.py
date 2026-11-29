@@ -7,6 +7,7 @@ import pytest
 from app.core.errors import AppError, ErrorCode
 from app.generation.query_understanding import (
     add_official_terms,
+    build_variants,
     canonical_agency,
     detect_jurisdictions,
     detect_language,
@@ -230,3 +231,37 @@ def test_condense_rejection_rules() -> None:
     assert condense_rejection("and urgent?", "urgent passport fee in Karachi?", history) == "jurisdiction"
     assert condense_rejection("and urgent?", "urgent passport fee in Lahore?", history) is None
     assert condense_rejection("fee in Karachi?", "passport fee in Karachi?", history) is None
+
+
+# ---------------------------------------------------------------- advice: the general-rule variant
+
+
+def test_general_rule_variant_is_always_among_the_first_three() -> None:
+    general = "What is the surcharge for late filing to be included in the ATL?"
+    own = "Mujhe FBR ka notice aya hai, kya mujhe appeal karni chahiye?"
+    english = "I got an FBR notice, should I appeal?"
+    urdu = "مجھے ایف بی آر کا نوٹس آیا ہے"
+    assert build_variants(own, english, urdu, (), general=general)[:3] == (own, general, english)
+    # a condensed follow-up: the rewrite, the user's own words, then the general rule
+    condensed = build_variants("rewrite of it", english, urdu, (), users_own=own, general=general)
+    assert condensed[:3] == ("rewrite of it", own, general)
+    assert general in build_variants(own, english, urdu, ("a", "b"), users_own=own, general=general)[:3]
+    assert build_variants(own, english, urdu, ()) == (own, english, urdu)  # no general: unchanged
+
+
+async def test_understand_puts_the_general_rule_of_an_advice_question_in_the_variants() -> None:
+    question = "Mujhe FBR ka notice aya hai ke main ne return late file kiya, kya mujhe appeal karni chahiye?"
+    general = "What is the surcharge for late filing to be included in the ATL?"
+    english = "I got an FBR notice for filing my return late, should I appeal?"
+    llm = FakeLLM(replies=[helper_reply(english_query=english, advice_request=True, general_query=general)])
+    q = await understand(question, llm)
+    assert q.advice_request and q.general_query == general
+    assert q.variants[:2] == (question, general)
+    assert q.english_query is not None and q.variants.index(q.english_query) == 2
+    assert "general_query" in llm.seen[0][0].content
+
+
+async def test_general_query_is_ignored_when_the_question_is_not_advice() -> None:
+    llm = FakeLLM(replies=[helper_reply(english_query="What is the fee?", general_query="Something else")])
+    q = await understand("What is the passport fee?", llm)
+    assert q.general_query is None and "Something else" not in q.variants

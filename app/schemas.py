@@ -304,6 +304,9 @@ class RetrievedChunk(Base):
     rrf_score: float | None = None
     rerank_score: float | None = None
     used_in_context: bool = False
+    kept_by: Literal["rerank", "dense", "table_sibling"] | None = Field(
+        default=None, description="Why a context chunk was included (null when not in the context)."
+    )
     cited: bool = False
     injection_flag: bool = False
 
@@ -317,6 +320,9 @@ class RetrievalInfo(Base):
     candidates_fetched: int
     chunks_used: int
     threshold: float
+    threshold_dense: float | None = Field(
+        default=None, description="Dense-similarity refusal threshold; refusal needs both signals weak."
+    )
     chunks: list[RetrievedChunk]
 
 
