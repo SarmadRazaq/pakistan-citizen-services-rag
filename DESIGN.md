@@ -286,7 +286,7 @@ re-raised by the service.
 | 2 | `corpus_check` | Counts servable Documents in Scope (and in `doc_ids` when given). | Refusal `no_documents` |
 | 3 | `understand` | One call to the helper model (`gpt-4.1-mini` in the evaluated setup) returns the question's Language, an English and an Urdu-script rewrite, up to 3 sub-questions, agencies, Jurisdictions, advice, off-topic, injection-suspect and emergency flags. Code detects the Language too, and the Answer language defaults to the question's. | Refusal `off_topic` |
 | 4 | `retrieve` | The retriever (section 4.6) embeds every query variant, runs hybrid search for each in parallel, fuses with RRF, dedupes, reranks the top `candidates_k` (20) and keeps up to `context_k` (5) with rerank score at least `tau_keep` (0.2), and always at least one. A detected agency or province filter that finds nothing is relaxed and the relaxation is recorded as a flag. | none |
-| 5 | `relevance_gate` | Refuses before calling the generator when there is no context or the best rerank score is below `tau_refuse` (0.3). | Refusal `insufficient_context` |
+| 5 | `relevance_gate` | Refuses before calling the generator when there is no context or the best rerank score is below `tau_refuse` (0.2, tuned on the dev split). | Refusal `insufficient_context` |
 | 6 | `generate` | Builds the prompt (section 4.8) and calls the model chain. Private chunks follow `private_context_policy`. | 503 |
 | 7 | `guard_output` | Parses the JSON, verifies every Citation, checks for a prompt leak, secrets, wrong language and directive advice. Chooses a retry mode or a refusal. At most 3 generate calls per question: the first, one JSON repair, one regeneration. | back to `generate`, or Refusal `guardrail_output` |
 | 8 | `finalize` | Attaches the verified Citations and the Notices written by code. | Answer, Partial answer, Degraded answer |
@@ -363,8 +363,8 @@ unmodified copies) or written by the student and labelled as such in the manifes
   (`corpus/raw/manual/`, gitignored).
 - **Ingested (27 Nov):** 38 READY Documents (20 PDF, 18 HTML), 3,427 chunks. The 338-page Urdu Income Tax Rules
   failed OCR and are not indexed.
-- **Contamination:** with no sources, the generator scores 0.29 out of 2 on the judge, against 0.96 with
-  retrieval (+0.68). The answers come from the documents, not from what the model already knew. See
+- **Contamination:** with no sources, the generator scores 0.18 out of 2 on the judge, against 1.07 with
+  retrieval (+0.89). The answers come from the documents, not from what the model already knew. See
   [EVAL.md](EVAL.md) "Contamination".
 
 ### 4.2 Text extraction
@@ -524,14 +524,18 @@ embeddings API returns no sparse vector ([hosted.py](app/retrieval/hosted.py), `
 | Criterion | text-embedding-3-large at 1024 dimensions |
 |---|---|
 | Availability | Works with the same OpenAI account and key as the LLM: one vendor, one key. |
-| Quality | OpenAI's strongest embedding model and multilingual, so an Urdu question can land near the matching English passage. How well it does on **Urdu and Roman Urdu** here is unmeasured until the evaluation runs. |
+| Quality | OpenAI's strongest embedding model and multilingual, so an Urdu question can land near the matching English passage. On this corpus, Urdu-script questions reach Hit@5 1.000 and Roman Urdu 0.857, against 0.875 for English (section 4.4, "Measured"). |
 | Dimensions | The model supports shortened vectors through `dimensions`. 1024 keeps the same collection size and schema as BGE-M3, at a small quality cost compared with the full 3072. |
 | Context | Up to about 8k input tokens, far above a 512-token chunk plus its header. |
 | Operations | No GPU and no model download for embeddings, so the Docker image stays small. |
 
 **Roman Urdu.** No embedding model is trained much on Roman Urdu, which has no standard spelling ("kya/kia",
 "pasport"). Rather than hope, the pipeline also rewrites the question into English and into Urdu script (one
-helper call) and searches all variants, then fuses the results (section 4.6).
+helper call) and searches all variants, then fuses the results (section 4.6). The English rewrite uses the
+official terms the documents use (CNIC, NICOP, CRC, FIR, NTN), with a small code glossary
+(`OFFICIAL_TERMS` in [app/generation/query_understanding.py](app/generation/query_understanding.py)) as a
+backstop: when the helper wrote "identity card" for شناختی کارڈ, NADRA's CNIC fee table never reached the
+candidates and the question was refused (edge-case report #1).
 
 **Alternatives rejected or kept as switches.**
 
@@ -562,7 +566,7 @@ helper call) and searches all variants, then fuses the results (section 4.6).
   tokens, deterministic hashing and the absence of IDF.
 - [scripts/check_models.py](scripts/check_models.py) `--probe` is a live check of the key, the model id and the
   1024-dimension response.
-- **Measured, by language** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-27`, 33 approved test items), baseline config):
+- **Measured, by language** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-29-all`, 33 approved test items), baseline config; retrieval through `/search`, before query understanding):
   - English: Hit@5 0.875.
   - Urdu script: Hit@5 1.000.
   - Roman Urdu: Hit@5 0.857.
@@ -710,19 +714,20 @@ original question only. They now take the best score over the query variants (EV
   (45 tests including the relevance gate and filter relaxation).
 - Metrics are implemented and tested: Hit@1/3/5/10, Recall@5/10, MRR@10, nDCG@10 in
   [evals/metrics.py](evals/metrics.py) ([tests/unit/test_eval_metrics.py](tests/unit/test_eval_metrics.py)).
-- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-27`, 33 approved test items)). The winner rule was fixed in advance: maximise MRR@10 on the test split.
+- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-29-all`, 33 approved test items)). The winner rule was fixed in advance: maximise MRR@10 on the test split.
 
-  | Config | MRR@10 | Hit@5 | False refusal | Judge correctness (0-2) |
-  |---|---|---|---|---|
-  | `R4_hybrid_rerank` | 0.701 | 0.893 | 0.179 | 0.96 |
-  | `R1_dense_only` | 0.726 | 0.929 | 0.036 | 0.89 |
-  | `R5_hybrid_no_rerank` | 0.684 | 0.857 | 0.071 | 1.00 |
+  | Config | MRR@10 | Hit@5 | False refusal | Judge correctness (0-2) | Incorrect answers | RAGAS faithfulness |
+  |---|---|---|---|---|---|---|
+  | `R4_hybrid_rerank` | 0.701 | 0.893 | 0.214 | 1.07 | **3** | **0.951** |
+  | `R1_dense_only` | **0.726** | **0.929** | **0.000** | **1.14** | 6 | 0.895 |
+  | `R5_hybrid_no_rerank` | 0.684 | 0.857 | **0.000** | **1.14** | 8 | 0.852 |
 
-  - **By the rule, dense-only wins,** by about one question out of 33.
-  - **But it gives twice as many wrong answers** (12 against 6). The reranker's value is in answer quality, not
-    ranking.
-  - **The default therefore stays hybrid plus rerank,** a deviation recorded in EVAL.md "Winner and what it
-    means". The service applies the `X-Eval-Config` override header
+  - **By the rule, dense-only wins,** by about one question out of 33, and it also refuses nothing it should answer.
+  - **But it gives twice as many wrong answers** (6 against 3), and RAGAS rates hybrid plus rerank higher on
+    faithfulness (0.951 against 0.895) and factual correctness (0.547 against 0.374). The reranker's value is in
+    answer quality, not ranking.
+  - **The default therefore stays hybrid plus rerank:** for a citizen helpdesk a wrong fee or deadline costs more
+    than a refusal. This deviation from the rule is recorded in EVAL.md "Winner and what it means". The service applies the `X-Eval-Config` override header
   (`retrieval_mode`, `rerank`, `generation_model`) for admin callers when `EVAL_OVERRIDES_ENABLED=true`
   ([app/core/eval_overrides.py](app/core/eval_overrides.py)), so `R1` and `R5` are real measurements on one
   running service. The harness still marks a row "NOT honoured" if the service does not echo the header.
@@ -809,12 +814,13 @@ A normal question makes:
 - one generation call, plus at most one JSON repair and one regeneration;
 - one embedding call per query variant (cached).
 
-The evaluation adds one `gpt-4o` judge call per question. **Measured cost per question: about $0.0015**
-(398 answered questions in `request_log`: on average 2,557 input and 385 output tokens, priced from
-`MODEL_PRICES`).
+The evaluation adds one `gpt-4o` judge call per question. **Measured cost per question: about $0.002**
+(29 Nov eval run, baseline: on average 2,823 input and 419 output tokens over all model calls, priced from
+`MODEL_PRICES`; the request log for the same day shows $0.0020 to $0.0032 per answered question).
 
-**Latency.** Measured on the approved test split, baseline config: **p50 11.3 s, p95 18.3 s**. Dense-only, which
-skips the local rerank, has p50 5.8 s. The reranker on the laptop GPU is the biggest step after generation. Per
+**Latency.** Measured on the approved test split, baseline config: **p50 10.5 s, p95 18.1 s**. Dense-only, which
+skips the local rerank, has p50 5.7 s. The reranker model now loads in the background at startup, so the first
+question after a restart no longer pays about 70 s for loading it (17 s measured). The reranker on the laptop GPU is the biggest step after generation. Per
 question the latency is the sum of:
 - the input guard (local);
 - the helper call;
@@ -878,10 +884,10 @@ terms. Reranking runs on the local GPU.
   [tests/api/test_ask_api.py](tests/api/test_ask_api.py): the 503 path.
 - [tests/unit/test_cost.py](tests/unit/test_cost.py): cost per request.
 - Contamination control: `CB_closed_book` asks the generator the golden questions with no sources.
-- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-27`, 33 approved test items)). Judge correctness was equal (0.96 for both models), but `gpt-4o-mini` refused far more
-  often (false refusal 0.321 against 0.179). So `gpt-4.1-mini` stays first. Neither model meets the pre-set
-  refusal-accuracy bar of 0.8, and faithfulness (RAGAS) is not measured. Contamination: closed-book 0.29 against
-  0.96 with retrieval.
+- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-29-all`, 33 approved test items)). By the pre-set rule (maximise judge correctness, subject to faithfulness at least 0.85,
+  refusal accuracy at least 0.8 and language accuracy at least 0.9), `gpt-4.1-mini` wins: judge 1.07 against 1.00,
+  RAGAS faithfulness 0.951 against 0.875, refusal accuracy 0.818 against 0.758. `gpt-4o-mini` fails the refusal
+  bar. Contamination: closed-book 0.18 against 1.07 with retrieval.
 
 ### 4.8 Prompt design
 
@@ -933,10 +939,15 @@ commas, validates it with pydantic, and does one repair call before giving up.
   paths, private-context policy.
 - [tests/unit/test_guard_output.py](tests/unit/test_guard_output.py) (22) and
   [tests/unit/test_guard_input.py](tests/unit/test_guard_input.py) (13).
-- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-27`, 33 approved test items), baseline):
+- **Measured** ([EVAL.md](EVAL.md) (run `approved-test-2026-11-29-all`, 33 approved test items), baseline):
   - answer-language accuracy 1.000;
-  - all 7 unanswerable test and dev items refused (refusal F1 0.667 on test, limited by false refusals);
-  - citation validity 0.609.
+  - every unanswerable test item refused (refusal recall 1.0; refusal F1 0.625, limited by false refusals);
+  - citation validity 0.636; RAGAS faithfulness 0.951.
+- **The answer language is taken from the user's own words.** A follow-up is first condensed into a standalone
+  question; the language used to be detected on that rewrite, so an Urdu question in a Roman Urdu chat was
+  answered in Roman Urdu. The condensed rewrite, history and memories no longer change the language, and a
+  rewrite that drops the card or agency the user named, or adds a province from a memory, is rejected
+  (edge-case report #20, #21).
 - The run also found a gap the quote check does not cover. An answer can quote real text and still state a
   number taken from a different cited Source (q_tx_002 said Rs 25,000, while the cited ATL page says Rs 1,000).
   A per-sentence number check is the planned fix (EVAL.md "Failure analysis").
@@ -968,6 +979,9 @@ Versioned REST under `/api/v1`, health at the root. Interactive documentation is
 | POST | `/api/v1/search` | Retrieval only: ranked chunks with every score | 200 | 401, 404, 422, 503 |
 | POST | `/api/v1/feedback` | Thumbs up or down on one of my own answers | 201 | 401, 404, 422 |
 | GET | `/api/v1/metrics/summary` | Latency, tokens, cost and error rates | 200 | 401 |
+| GET | `/api/v1/evals/runs` | Saved evaluation runs, newest first, one marked `headline` (Evaluation page) | 200 | 401 |
+| GET | `/api/v1/evals/runs/{name}` | One run: facts plus per-configuration metrics, failure counts and failed items | 200 | 401, 404, 503 |
+| GET | `/api/v1/evals/runs/{name}/questions?config=` | Scored questions of one configuration with question and answer text | 200 | 401, 404, 503 |
 | GET | `/health/live` | Process is up | 200 | n/a |
 | GET | `/health/ready` | Qdrant and each hosted API the configuration uses (LLM, embeddings) reachable with the key | 200 | 503 |
 
@@ -1053,6 +1067,13 @@ JWT bearer tokens ([app/core/security.py](app/core/security.py), [app/core/auth_
   [scripts/create_admin.py](scripts/create_admin.py), never through the API.
 - The frontend keeps the token in a server-side cookie handled by its own server routes
   (`frontend/src/lib/server/`), not in `localStorage`.
+- **Guest sessions.** Signing up is optional. On a first visit the Next.js proxy (`frontend/src/proxy.ts`)
+  calls `POST /auth/guest`, which creates a private `user` account with no usable password on a reserved email
+  domain, and stores its token (7 days, `GUEST_TOKEN_TTL_HOURS`) in the same cookie. Guests therefore get the
+  same tenant isolation as everyone else: their chats, memories and uploads are private to that browser.
+  Guest creation is rate-limited per IP (`RATE_LIMIT_GUEST`, 20 an hour). Chosen over anonymous access to the
+  public corpus because every existing route, quota and isolation test keeps working unchanged. Cost: guest
+  rows accumulate, and a guest's data is not moved when they later sign up.
 
 JWT in a header was chosen over server sessions because the brief asks for a token-based API and the API is
 consumed by more than one client (the browser app, the evaluation harness, curl).
@@ -1271,6 +1292,15 @@ What exists in the code today, and what does not.
   answers), average input and output tokens, cost and list price per completed question, and, for admins, the
   provider mix per model. Users see their own rows, admins every row. The `/metrics` page in the frontend shows
   these with a window selector. Token counts sum the helper call and every generation attempt.
+- **Evaluation page.** `GET /evals/runs`, `/evals/runs/{name}` and `/evals/runs/{name}/questions?config=`
+  ([EvalResultsService](app/observability/evals.py)) serve the saved `python -m evals.run` output under
+  `EVAL_RESULTS_DIR` (default `evals/results`) read-only, so a grader can see the numbers of EVAL.md in the
+  product at `/evaluation`: run facts, the reproduce command, the configuration comparison with the best value
+  per column, a plain-language summary generated from the numbers, per-language and per-type tables, and the
+  failed questions. Run and config names are matched against `^[A-Za-z0-9._-]{1,80}$` and must exist directly
+  under the results directory (404 otherwise); the server URL and absolute paths are stripped from the output;
+  a corrupt file is a 503 Problem, never a 500. Parsed files are cached by path and mtime. Any signed-in user,
+  guests included, may read it.
 - **Cost.** [request_cost](app/observability/cost.py) writes `list_price_usd` (tokens times `MODEL_PRICES`, USD
   per 1M tokens, empty by default so no price is invented) and `cost_usd` (the same figure only when
   the hosted calls are billed: `LLM_BILLED`, which defaults to true; the local model is $0). Per-step timings and token counts are also
@@ -1408,8 +1438,10 @@ Stated plainly, so a reader does not have to find them.
 - **The golden set is small:** 48 items (33 test, 15 dev; 7 unanswerable; 16 in Urdu or Roman Urdu). One
   question moves a rate by about 3 points. The items were drafted from the corpus text and reviewed against their
   sources with AI assistance; the student's own review is still due.
-- **Roman Urdu answers are the weakest result:** judge correctness 0.29, against 1.12 for English, although
-  retrieval is close.
+- **Roman Urdu answers are the weakest result:** judge correctness 0.57 (up from 0.29 on 27 Nov), against 1.12
+  for English, although retrieval is close.
+- **Retrieval metrics skip query understanding:** they are measured through `/search`, so the official-term and
+  rewrite fixes show in the answer metrics only (EVAL.md "What changed since the 27 Nov run").
 - **The judge shares a vendor with the generator** (`gpt-4o` judging `gpt-4.1-mini`), so the kappa check matters
   more (section 4.7).
 - **No chunk-size or embedding-model comparison** has been set up (section 4.3, 4.4).
