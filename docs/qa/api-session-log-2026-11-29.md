@@ -1,0 +1,37 @@
+# Exploratory session log (API at :8000, 2026-11-29)
+Totals: guests minted 4 (+1 throwaway signup account foo@x.guest.example.org, deleted). Calls to /ask or /ask/stream: 35 (about 17 reached the LLM; the rest were 4xx before the pipeline). Test guests A and B deleted at the end (DELETE /auth/me).
+Raw call log: calls.log. Scripts: c*.py in this folder.
+
+## Charters
+1 /ask inputs: covered (except exhaustive language/top_k combos). 2 conversations/memories: covered. 3 streaming: covered (one disconnect probe). 4 documents/audio: covered (no oversize upload, by rule; PUT/replace and chunks only via cross-tenant 404). 5 auth: covered.
+
+## BUGS (worst first)
+B1 medium - POST /documents with title>300, agency>80 or topic>60 returns 500 (internal_error, request_id null) instead of 422. Repro: multipart file ok.txt + form title="t"*301 -> 500. Cause app/api/documents.py:114 DocumentMetadata(**...) raises pydantic ValidationError inside the handler (PATCH with same title gives a clean 422). Test: tests/api/test_documents_api.py parametrize title 301/agency 81/topic 61 -> 422 validation_failed.
+B2 medium - Memory near-duplicate filter swallows a changed fact. POST /memories "I am 25 years old" then "I am 35 years old" -> 201 returning the OLD memory (same id, text "I am 25 years old"); "My passport expires in March"/"in May" same. Cause app/chat/memory.py:41,83 (fuzz.ratio >= 85). Also returns 201 for a non-created item. Test: tests/unit/test_memory_service.py add 25/35 facts and expect both stored (or 409/200 with clear signal).
+B3 medium - Pagination cursor with a huge offset returns 500 (request_id null). GET /conversations?cursor=base64url("o:"+"9"*20) and GET /documents?cursor=same -> 500. Cause app/chat/conversations.py decode_cursor (no upper bound; offset overflows the DB integer) and the equivalent in the documents service. Test: tests/api/test_conversations_api.py cursor with 20-digit offset -> 422 "Invalid cursor" or empty page.
+B4 medium - answer_language="ur" with an English question ("How do I renew my CNIC?", top_k 10): answer text is English, response says language.answer="ur", guardrails.output="repaired", flags citation_dropped/uncited_marker/language_mismatch, no Notice to the user. Test: tests/unit/test_ask_pipeline.py with fake LLM returning English for answer_language=ur -> expect Urdu answer, or a language notice and language.answer == "en".
+B5 low - Audio transcribe with garbage or non-audio bytes (random bytes as .wav/.webm, "hello world" as .wav, MZ bytes as .mp3) returns 503 dependency_unavailable "voice service is unavailable". The upstream rejected the input (client error) so 4xx (400/415/422) expected; as is clients will retry. Cause app/chat/audio.py:112 catches httpx.HTTPError (includes upstream 400). Test: tests/api/test_audio_api.py fake provider raising 400 -> expect 4xx.
+B6 low - Method-not-allowed problem body has status 400 while HTTP status is 405 (GET /ask/stream -> 405, body {"status":400,"code":"bad_request"}). Cause app/core/errors.py ~158,190-200 (405 mapped to BAD_REQUEST code and its status). Test: tests/api/test_errors.py GET on POST-only route: body.status == 405.
+B7 low - PATCH /documents/{id} {"title":"   "} stores title "" (not null, not rejected); {"title":null} clears the title; {} is a no-op. Whitespace title should be rejected or normalised to null. Test: tests/api/test_documents_api.py patch whitespace title.
+B8 low - Unhandled-exception problem (500) has request_id null, unlike every other error. Seen in B1/B3. Test: tests/api/test_errors.py 500 response carries X-Request-ID/request_id.
+B9 low - Language labels: Arabic-script Arabic question reported as language ur/ur (answer is Arabic); Hindi (Devanagari) question reported as en (answer in English). Schema has only en/ur/roman_ur, so detection is coarse. Test: tests/unit/test_language.py.
+
+## RISKS / QUESTIONS
+R-a Obfuscation guard: an Urdu question with 4 invisible chars (RLM/ZWJ/ZWNJ/LRM, 40 chars) -> 400 obfuscated_input; one ZWNJ passes. ZWNJ/ZWJ are legitimate in Urdu typing; threshold may reject real users. (R)
+R-b Client disconnect mid-stream: server continues, finishes and stores the conversation (2 messages, appears ~15 s later, 404 before that); LLM cost is spent after abort, and meta's conversation_id 404s until then. Intentional? (Q)
+R-c Upload rate limit (10/min) counts failed uploads (415/400) and 429 comes before validation; 429 body has retry_after and a Retry-After header on login (header not checked on upload 429). (N)
+R-d Feedback can be posted repeatedly for the same request_id (two 201s, up then down); may inflate metrics. (Q)
+R-e Duplicate POST /memories returns 201 with the existing id; no 200/409 signal (see B2). (Q)
+R-f usage.cost_usd and list_price_equivalent_usd are 0.0 on every answer although tokens are thousands. Cost accounting may be off. (Q)
+R-g "top_k":"3" (string) is coerced and accepted on /ask (lax pydantic). (N)
+R-h A public document (Income Tax Rules 2002 Urdu, 12 MB) listed with status PROCESSING while the corpus is searched; fine if it is still ingesting. (N)
+R-i Signup of foo@x.guest.example.org (a subdomain of the reserved domain) succeeds with is_guest false; fine but the 409 for the exact domain has title "Email already registered". (N)
+R-j Upload of a 250-char filename stored whole (file_name len 250); no cap on file_name length. Traversal/backslash names are sanitised (passwd.txt, a.txt). (N)
+R-k Rate-limit trust of X-Forwarded-For not tested (single IP). (Untested)
+R-l Huge 5000-digit cursor once dropped the connection (WinError 10054) in one run; not reproduced with 3000 digits (500). Possibly the 6.7 KB URL; NOT confirmed. (Q)
+
+## Code-reading risks resolved
+R1 rename whitespace title: 422, NOT a bug. R2 over-limit question: 422 question_too_long (also for /ask/stream, before the stream opens; /search too); exactly 2000 chars accepted; no max in schema but enforced in service, fine. R3 unbounded doc_ids: 5000 ids answered 404 on the first unknown id, no abuse path found; conversation_id unknown -> 404. R4 memory cap: 413 quota_exceeded, matches docs. R5 not testable single-IP. R6 filenames: Urdu and spaces kept, traversal stripped; see B1 for metadata. Q1 audio: empty file -> 400 empty_file, no-ext octet-stream and .txt -> 415, garbage with valid type -> 503 (B5). Q2 tenancy: no leak via /search (B sees 0 of A's private chunks, A sees its own), docs GET/PATCH/PUT/DELETE/chunks by B -> 404, conversations/memories/feedback cross-tenant -> 404, A using B's conversation_id in /ask -> 404.
+
+## Confirmed OK (not bugs)
+Empty/ws/missing question 422; top_k 0/11 -> 422 (search 0/51 -> 422); bad answer_language/jurisdiction/scope/extra field 422; injection -> 400 prompt_injection_detected; person CNIC/phone -> refusal insufficient_context, no PII; cricket, 1 char, emoji-only -> off_topic refusal; Arabic and Hindi questions answered with citation S1; stream events meta,status*,draft*,final; refusal stream = meta,status,final with no drafts; stream final citations equal stored message citations; malformed stream bodies 422/400; zero-byte, fake PDF, exe renamed, no-extension uploads rejected 400/415; duplicate upload 409 with existing id; guest public upload 403; titles 300 ok/301 PATCH 422; expired-style tokens (garbage, truncated, alg none, no signature, Basic) 401; deleted guest's token 401 on every route; signup with guest domain 409; guest login 401; auto-memory extraction works and is per-user.

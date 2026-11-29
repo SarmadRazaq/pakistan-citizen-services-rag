@@ -11,4 +11,6 @@
 # why it stays out of requirements.txt / requirements-dev.txt, CI and the CPU image.
 -c requirements.txt
 
-ragas
+ragas==0.3.1
+# ragas 0.3.1 imports langchain_community.chat_models.vertexai, which langchain-community 0.4 removed.
+langchain-community<0.4
