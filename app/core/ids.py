@@ -23,6 +23,18 @@ def new_feedback_id() -> str:
     return f"f_{uuid.uuid4().hex}"
 
 
+def new_conversation_id() -> str:
+    return f"c_{uuid.uuid4().hex}"
+
+
+def new_message_id() -> str:
+    return f"m_{uuid.uuid4().hex}"
+
+
+def new_memory_id() -> str:
+    return f"k_{uuid.uuid4().hex}"
+
+
 def normalize_for_hash(text: str) -> str:
     """NFKC + collapsed whitespace, so cosmetic differences do not change content hashes."""
     return " ".join(unicodedata.normalize("NFKC", text).split())

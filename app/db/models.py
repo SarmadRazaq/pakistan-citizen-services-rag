@@ -106,3 +106,38 @@ class Feedback(OwnedMixin, Base):
     rating: Mapped[str] = mapped_column(String(4))  # up | down
     comment: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Conversation(OwnedMixin, Base):
+    """A saved chat (ADR 0002). Question and answer text is stored here, per user, deletable."""
+
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # "c_<uuid hex>"
+    title: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ChatMessage(OwnedMixin, Base):
+    __tablename__ = "chat_messages"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # "m_<uuid hex>"
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(10))  # user | assistant
+    content: Mapped[str] = mapped_column(Text)
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSON)  # the AskResponse, assistant rows only
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class UserMemory(OwnedMixin, Base):
+    """A short fact the user stated about themself (ADR 0002 decision 3)."""
+
+    __tablename__ = "user_memories"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # "k_<uuid hex>"
+    content: Mapped[str] = mapped_column(String(200))
+    source: Mapped[str] = mapped_column(String(10), default="auto")  # auto | manual
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

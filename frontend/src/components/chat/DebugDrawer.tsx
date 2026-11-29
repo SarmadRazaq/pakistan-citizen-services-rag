@@ -14,7 +14,7 @@ const STEP_ORDER = ["understand", "retrieve", "rerank", "generate", "guard_outpu
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="border-t border-border py-3 first:border-t-0">
-      <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">{title}</h3>
+      <h3 className="mb-1.5 font-bold">{title}</h3>
       {children}
     </section>
   );
@@ -52,37 +52,37 @@ export function DebugDrawer({ response, open, onClose }: { response: AskResponse
       onClick={(e) => {
         if (e.target === ref.current) onClose();
       }}
-      className="ms-auto me-0 mt-0 mb-0 h-dvh max-h-dvh w-[min(28rem,100vw)] max-w-full border-s border-border bg-surface p-0 text-fg shadow-2xl"
+      className="ms-auto me-0 mt-0 mb-0 h-dvh max-h-dvh w-[min(28rem,100vw)] max-w-full drawer-end border-s border-border bg-surface p-0 text-fg shadow-pop"
     >
       {open && (
         <div className="flex h-full flex-col">
           <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <h2 id={titleId} className="font-semibold">
-              Debug
+            <h2 id={titleId} className="text-lg font-bold">
+              Technical details
             </h2>
-            <Button variant="ghost" onClick={onClose} aria-label="Close debug drawer">
-              ✕
+            <Button variant="ghost" onClick={onClose} aria-label="Close technical details">
+              Close
             </Button>
           </div>
           {!r ? (
             <p className="p-4 text-sm text-muted">No answer selected.</p>
           ) : (
             <div className="flex-1 overflow-y-auto px-4 pb-6 text-sm">
-              <Section title="Query variants">
+              <Section title="How your question was searched">
                 <ol className="flex flex-col gap-1">
                   {r.retrieval.query_variants.map((v, i) => (
-                    <li key={i} className="rounded bg-surface-2 px-2 py-1">
-                      <span className="me-2 text-xs font-medium text-muted">{VARIANT_LABEL[i] ?? `Variant ${i + 1}`}</span>
+                    <li key={i} className="bg-surface-2 px-2 py-1">
+                      <span className="me-2 text-sm text-muted">{VARIANT_LABEL[i] ?? `Variant ${i + 1}`}</span>
                       <span dir="auto" lang={isArabicScript(v) ? "ur" : undefined}>
                         {v}
                       </span>
                     </li>
                   ))}
-                  {r.retrieval.query_variants.length === 0 && <li className="text-muted">none (stopped before retrieval)</li>}
+                  {r.retrieval.query_variants.length === 0 && <li className="text-muted">None. The question stopped before the search.</li>}
                 </ol>
                 {(r.retrieval.sub_queries ?? []).length > 0 && (
                   <>
-                    <p className="mt-2 text-xs font-medium text-muted">Sub-queries</p>
+                    <p className="mt-2 text-sm text-muted">Parts of the question</p>
                     <ul className="list-disc ps-5">
                       {r.retrieval.sub_queries!.map((q) => (
                         <li key={q} dir="auto">
@@ -94,54 +94,54 @@ export function DebugDrawer({ response, open, onClose }: { response: AskResponse
                 )}
               </Section>
 
-              <Section title="Filters and flags">
+              <Section title="Filters and checks">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                   <dt className="text-muted">Agency</dt>
                   <dd>{(r.retrieval.agency_filter ?? []).join(", ") || "—"}</dd>
                   <dt className="text-muted">Province</dt>
                   <dd>{(r.retrieval.jurisdiction_filter ?? []).map((j) => JURISDICTION_LABEL[j]).join(", ") || "—"}</dd>
-                  <dt className="text-muted">Advice request</dt>
+                  <dt className="text-muted">Asks for advice</dt>
                   <dd>{r.retrieval.advice_request ? <Badge tone="warn">yes</Badge> : "no"}</dd>
-                  <dt className="text-muted">Guardrails</dt>
+                  <dt className="text-muted">Safety checks</dt>
                   <dd className="flex flex-wrap gap-1">
-                    <Badge tone={r.guardrails?.input === "passed" ? "ok" : "warn"}>input {r.guardrails?.input ?? "passed"}</Badge>
-                    <Badge tone={r.guardrails?.output === "passed" ? "ok" : "warn"}>output {r.guardrails?.output ?? "passed"}</Badge>
+                    <Badge tone={r.guardrails?.input === "passed" ? "ok" : "warn"}>question {r.guardrails?.input ?? "passed"}</Badge>
+                    <Badge tone={r.guardrails?.output === "passed" ? "ok" : "warn"}>answer {r.guardrails?.output ?? "passed"}</Badge>
                     {(r.guardrails?.flags ?? []).map((f) => (
                       <Badge key={f}>{f}</Badge>
                     ))}
                   </dd>
-                  <dt className="text-muted">Threshold</dt>
-                  <dd className="font-mono">{r.retrieval.threshold}</dd>
+                  <dt className="text-muted">Minimum similarity</dt>
+                  <dd>{r.retrieval.threshold}</dd>
                 </dl>
               </Section>
 
-              <Section title={`Latency${latency.total != null ? ` · total ${latency.total} ms` : ""}`}>
+              <Section title={`Time taken${latency.total != null ? `, ${latency.total} ms in total` : ""}`}>
                 {steps.length === 0 ? (
-                  <p className="text-muted">not reported</p>
+                  <p className="text-muted">Not reported.</p>
                 ) : (
                   <ul className="flex flex-col gap-1">
                     {steps.map((k) => (
                       <li key={k} className="flex items-center gap-2">
-                        <span className="w-24 shrink-0 text-xs text-muted">{k}</span>
-                        <span aria-hidden="true" className="h-2 flex-1 rounded-full bg-surface-2">
+                        <span className="w-24 shrink-0 text-sm text-muted">{k}</span>
+                        <span aria-hidden="true" className="h-2 flex-1 bg-surface-2">
                           <span
-                            className="block h-2 rounded-full bg-info"
+                            className="block h-2 bg-muted"
                             style={{ width: `${((latency[k] ?? 0) / maxStep) * 100}%` }}
                           />
                         </span>
-                        <span className="w-16 shrink-0 text-end font-mono text-xs tabular-nums">{latency[k]} ms</span>
+                        <span className="w-16 shrink-0 text-end text-sm tabular-nums">{latency[k]} ms</span>
                       </li>
                     ))}
                   </ul>
                 )}
               </Section>
 
-              <Section title="Model and usage">
+              <Section title="Model and cost">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                   <dt className="text-muted">Endpoint</dt>
                   <dd>{r.provider.endpoint}</dd>
                   <dt className="text-muted">Model</dt>
-                  <dd className="break-all font-mono text-xs">{r.provider.model ?? "—"}</dd>
+                  <dd className="break-all">{r.provider.model ?? "—"}</dd>
                   {r.provider.seller && (
                     <>
                       <dt className="text-muted">Seller</dt>
@@ -151,14 +151,14 @@ export function DebugDrawer({ response, open, onClose }: { response: AskResponse
                   <dt className="text-muted">Attempts</dt>
                   <dd>{r.provider.attempts}</dd>
                   <dt className="text-muted">Tokens</dt>
-                  <dd className="font-mono text-xs">
-                    {r.usage?.input_tokens ?? 0} in · {r.usage?.output_tokens ?? 0} out
+                  <dd>
+                    {r.usage?.input_tokens ?? 0} in, {r.usage?.output_tokens ?? 0} out
                   </dd>
                   <dt className="text-muted">Cost</dt>
-                  <dd className="font-mono text-xs">
-                    ${(r.usage?.cost_usd ?? 0).toFixed(4)} (list price ${(r.usage?.list_price_equivalent_usd ?? 0).toFixed(4)})
+                  <dd>
+                    ${(r.usage?.cost_usd ?? 0).toFixed(4)} (at list price ${(r.usage?.list_price_equivalent_usd ?? 0).toFixed(4)})
                   </dd>
-                  <dt className="text-muted">Degraded</dt>
+                  <dt className="text-muted">Backup model used</dt>
                   <dd>{r.degraded ? <Badge tone="warn">yes</Badge> : "no"}</dd>
                 </dl>
               </Section>
@@ -166,9 +166,9 @@ export function DebugDrawer({ response, open, onClose }: { response: AskResponse
               <Section title="Identifiers">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
                   <dt className="text-muted">Request ID</dt>
-                  <dd className="break-all font-mono text-xs">{r.request_id}</dd>
+                  <dd className="break-all">{r.request_id}</dd>
                   <dt className="text-muted">Trace ID</dt>
-                  <dd className="break-all font-mono text-xs">{r.trace_id ?? "—"}</dd>
+                  <dd className="break-all">{r.trace_id ?? "—"}</dd>
                 </dl>
               </Section>
             </div>

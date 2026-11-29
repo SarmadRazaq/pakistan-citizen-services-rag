@@ -7,7 +7,7 @@ evaluation swaps implementations through config alone. Data-access methods take 
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -230,6 +230,27 @@ class LLMClient(Protocol):
     async def available_models(self) -> list[str]: ...
 
 
+@runtime_checkable
+class StreamingLLMClient(Protocol):
+    """An `LLMClient` that can also stream (the LLMRouter). Optional: callers fall back to `complete`."""
+
+    def stream(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        purpose: Literal["generate", "helper", "judge"],
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+        model: str | None = None,
+    ) -> AsyncIterator[str | LLMResult]:
+        """Yield text deltas (`str`), then exactly one `LLMResult` carrying the full text and usage.
+
+        A model that fails before its first delta falls through to the next model of the chain; a
+        failure after deltas raises `AppError(LLM_UNAVAILABLE)`.
+        """
+        ...
+
+
 # ---------------------------------------------------------------- retrieval (rev 5 contract)
 
 
@@ -280,6 +301,7 @@ class UploadedFile:
 
 
 if TYPE_CHECKING:  # schemas import tenancy only; this keeps protocols importable from schemas-free code
+    from app.generation.streaming import StreamEvent
     from app.schemas import (
         AskRequest,
         AskResponse,
@@ -348,3 +370,10 @@ class AskService(Protocol):
     ) -> SearchResponse: ...
 
     async def feedback(self, ctx: TenantContext, request: FeedbackRequest) -> FeedbackOut: ...
+
+    async def open_stream(
+        self, ctx: TenantContext, request: AskRequest, *, overrides: EvalOverrides | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        """Validate everything that can fail with a normal error (404/422/400...), then return the
+        event stream of `POST /ask/stream`. Errors after this point arrive as an `error` event."""
+        ...

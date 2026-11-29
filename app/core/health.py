@@ -10,12 +10,16 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Literal
 
 import httpx
+import structlog
 
 from app import __version__
 from app.config import Settings
 from app.schemas import ComponentHealth, HealthResponse
+
+log = structlog.get_logger(__name__)
 
 ProbeFn = Callable[[], Awaitable[tuple[bool, str | None]]]
 
@@ -60,6 +64,44 @@ class HealthService:
         else:
             status = "ok"
         return HealthResponse(status=status, version=__version__, components=components)
+
+
+class ModelWarmup:
+    """Loads one lazily-loaded model in the background and reports readiness while it does.
+
+    `run()` never raises: a failure is logged and shows in readiness, and the model still loads on first use.
+    """
+
+    def __init__(self, name: str, warm: Callable[[], Awaitable[None]]) -> None:
+        self.name = name
+        self._warm = warm
+        self.state: Literal["pending", "warming", "ready", "failed"] = "pending"
+        self.error: str | None = None
+
+    async def run(self) -> None:
+        self.state = "warming"
+        started = time.perf_counter()
+        try:
+            await self._warm()
+        except asyncio.CancelledError:
+            self.state = "pending"
+            raise
+        except Exception as exc:  # never fatal: the first request loads the model instead
+            self.state, self.error = "failed", type(exc).__name__
+            log.warning(f"{self.name}.warm_failed", error=type(exc).__name__)
+            return
+        self.state = "ready"
+        log.info(f"{self.name}.warm", duration_s=round(time.perf_counter() - started, 2))
+
+    async def check(self) -> tuple[bool, str | None]:
+        if self.state == "ready":
+            return True, None
+        if self.state == "failed":
+            return False, f"warm-up failed ({self.error}); loads on first use"
+        return False, "warming"
+
+    def probe(self, *, required: bool = False) -> Probe:
+        return Probe(self.name, self.check, required=required)
 
 
 def _http_probe(
