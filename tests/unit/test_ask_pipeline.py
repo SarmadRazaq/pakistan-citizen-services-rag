@@ -900,3 +900,42 @@ async def test_older_public_document_is_labelled_superseded_in_the_prompt() -> N
     prompt = generate_calls(world.hosted)[0][-1].content
     assert prompt.count("superseded by") == 1
     assert "dated 2023-08-11" in prompt and 'date="2015-03-18"' in prompt
+
+
+async def test_doc_ids_reach_the_search_filters() -> None:
+    world = await make_world(hosted=[helper_reply(), answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)])])
+    await add_doc(world, "d_pass", PASSPORT_TEXT)
+    await world.service.ask(user(), AskRequest(question="urgent passport fee?", doc_ids=["d_pass"]))
+    assert world.retriever.queries[0].filters.doc_ids == ("d_pass",)
+
+
+async def test_chosen_document_skips_detected_agency_and_province_filters() -> None:
+    """An uploaded document has no agency or province: detected ones would only cause a miss."""
+    world = await make_world(
+        hosted=[helper_reply(agencies=["NADRA"]), answer_reply(GOOD_ANSWER, [("S1", GOOD_QUOTE)])]
+    )
+    await add_doc(world, "d_mine", PASSPORT_TEXT, owner="u_a", jurisdiction=None)
+    res = await world.service.ask(
+        user(), AskRequest(question="Urgent passport fee in Karachi?", doc_ids=["d_mine"])
+    )
+    assert len(world.retriever.queries) == 1
+    f = world.retriever.queries[0].filters
+    assert (f.doc_ids, f.agencies, f.jurisdictions) == (("d_mine",), None, None)
+    assert res.answerable is True
+    assert not {"agency_filter_relaxed", "jurisdiction_filter_relaxed"} & set(res.guardrails.flags)
+
+
+async def test_chosen_document_still_honours_requested_province_and_agency() -> None:
+    world = await make_world(hosted=[helper_reply()])
+    await add_doc(world, "d_mine", PASSPORT_TEXT, owner="u_a", jurisdiction=None)
+    await world.service.ask(
+        user(),
+        AskRequest(
+            question="Urgent passport fee?",
+            doc_ids=["d_mine"],
+            agencies=["NADRA"],
+            jurisdictions=[Jurisdiction.SINDH],
+        ),
+    )
+    f = world.retriever.queries[0].filters
+    assert (f.agencies, f.jurisdictions) == (("NADRA",), ("sindh",))

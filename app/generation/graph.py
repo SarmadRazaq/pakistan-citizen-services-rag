@@ -343,9 +343,12 @@ def build_graph(deps: PipelineDeps) -> Any:
         ctx, request, q = state["ctx"], state["request"], state["understanding"]
         req_agencies = tuple(request.agencies) if request.agencies else None
         req_places = tuple(j.value for j in request.jurisdictions) if request.jurisdictions else None
-        detected_agencies = None if req_agencies else (q.agencies or None)
+        # A user-chosen document is searched as is: an uploaded document usually has no agency or
+        # jurisdiction, so detected filters would only miss and trigger a relaxation pass.
+        pinned = bool(request.doc_ids)
+        detected_agencies = None if req_agencies or pinned else (q.agencies or None)
         detected_places = None
-        if req_places is None and q.jurisdictions:
+        if req_places is None and q.jurisdictions and not pinned:
             detected_places = tuple(dict.fromkeys([*(j.value for j in q.jurisdictions), "federal"]))
         doc_ids = tuple(request.doc_ids) if request.doc_ids else None
         context_k = request.top_k if "top_k" in request.model_fields_set else settings.context_k

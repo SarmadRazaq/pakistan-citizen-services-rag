@@ -3,6 +3,7 @@
 // The chat state machine: saved messages, one live streamed turn, stop, regenerate, edit.
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { docFilter } from "@/lib/askdoc";
 import { api, newRequestId } from "@/lib/client";
 import { STAGE_LABEL } from "@/lib/labels";
 import { ApiError, toProblem } from "@/lib/problem";
@@ -253,11 +254,10 @@ export function useChat({
       const o = optionsRef.current;
       const body: AskRequest = {
         question: text,
-        scope: o.scope,
+        ...docFilter(o.document, o.scope),
         answer_language: o.answerLanguage,
         jurisdictions: o.jurisdiction === "auto" ? null : [o.jurisdiction],
         agencies: null,
-        doc_ids: null,
         top_k: 5,
         conversation_id: convIdRef.current,
         use_memory: memoryRef.current,

@@ -1,8 +1,10 @@
 "use client";
 
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { docParam } from "@/lib/askdoc";
+import { api } from "@/lib/client";
 import { TOPIC_STARTERS } from "@/lib/labels";
 import { ApiError } from "@/lib/problem";
 import { useMemorySetting, useVoiceSetting } from "@/lib/settings";
@@ -98,11 +100,32 @@ const LOAD_FAILED = new ApiError({
 export function ChatView() {
   const params = useSearchParams();
   const urlId = params.get("c");
+  const router = useRouter();
+  const linkedDoc = docParam(params.get("doc"));
   const conv = useConversations();
   const { setActiveId, newChatNonce } = conv;
   const toast = useToast();
   const { isGuest } = useSession();
   const [options, setOptions] = useState<AskOptions>(DEFAULT_OPTIONS);
+  // "Ask about this document" link from the Documents page: /?doc=<id>. Only the id is read from
+  // the URL; the name shown comes from the server. The param is removed so a refresh does not re-pin.
+  useEffect(() => {
+    if (!params.get("doc")) return;
+    const rest = new URLSearchParams(params.toString());
+    rest.delete("doc");
+    router.replace(rest.size ? `/?${rest}` : "/");
+  }, [params, router]);
+  const pinnedFor = useRef<string | null>(null);
+  useEffect(() => {
+    // Not cancelled on cleanup: the param is removed from the URL right away, which must not drop the lookup.
+    if (!linkedDoc || pinnedFor.current === linkedDoc) return;
+    pinnedFor.current = linkedDoc;
+    api
+      .getDocument(linkedDoc)
+      .then((d) => setOptions((o) => ({ ...o, document: { id: d.id, name: d.file_name } })))
+      .catch(() => toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted. Ask without it, or pick another document." }));
+  }, [linkedDoc, toast]);
+
   const [useMemory] = useMemorySetting();
   const [voice] = useVoiceSetting();
   const composer = useRef<ComposerHandle>(null);
@@ -153,6 +176,7 @@ export function ChatView() {
   useEffect(() => {
     if (newChatNonce === firstNonce.current) return;
     reset();
+    setOptions((o) => (o.document ? { ...o, document: null } : o)); // a new chat starts with all documents
     setSources(null);
     setDebugTurn(null);
     stopSpeech();
