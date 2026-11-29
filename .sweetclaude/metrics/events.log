@@ -8,3 +8,13 @@ timestamp: 2026-11-24T18:39:24Z
 event: skill_invoked
 skill: find-skills
 phase: none
+---
+timestamp: 2026-11-27T20:35:33Z
+event: skill_invoked
+skill: find-skills
+phase: none
+---
+timestamp: 2026-11-27T20:36:49Z
+event: skill_invoked
+skill: example-skills:frontend-design
+phase: none
