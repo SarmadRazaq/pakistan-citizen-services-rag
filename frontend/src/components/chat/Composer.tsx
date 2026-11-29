@@ -349,7 +349,7 @@ export function Composer({
           <span className="inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-full bg-accent-tint ps-3 pe-1 text-sm text-fg">
             <FileIcon size={16} />
             <span className="min-w-0 [overflow-wrap:anywhere]" dir="auto">
-              Asking about: <span className="font-bold">{options.document.name}</span>
+              Asking about: <bdi className="font-bold">{options.document.name}</bdi>
             </span>
             <button
               type="button"

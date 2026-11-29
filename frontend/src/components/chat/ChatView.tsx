@@ -125,12 +125,14 @@ export function ChatView() {
       .then((d) => {
         // Only a READY Document can be searched; the same rule as the Document picker.
         if (d.status !== "READY") {
+          pinnedFor.current = null; // the same link can pin it once it is ready
           toast({ tone: "warn", title: "Document not ready", detail: `${d.file_name} is still being read or failed to load. Ask without it, or pick another document.` });
           return;
         }
         setOptions((o) => ({ ...o, document: { id: d.id, name: d.file_name } }));
       })
       .catch((err: unknown) => {
+        pinnedFor.current = null; // a retry of the same link looks it up again
         if (err instanceof ApiError && err.status === 404) {
           toast({ tone: "warn", title: "Document not found", detail: "It may have been deleted. Ask without it, or pick another document." });
         } else {
