@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { highlightQuotes, isArabicScript, markersIn, splitMarkers } from "./text.ts";
+import { highlightQuotes, isArabicScript, markersIn, splitMarkers, stripMarkers } from "./text.ts";
 
 describe("splitMarkers", () => {
   it("splits single, adjacent and grouped markers", () => {
@@ -57,5 +57,11 @@ describe("isArabicScript", () => {
     assert.equal(isArabicScript("شناختی کارڈ کی فیس کتنی ہے؟"), true);
     assert.equal(isArabicScript("Urgent passport banwane ki fee kitni hai?"), false);
     assert.equal(isArabicScript("12345"), false);
+  });
+});
+
+describe("stripMarkers", () => {
+  it("removes single, adjacent and grouped markers with the space before them", () => {
+    assert.equal(stripMarkers("Fee is Rs 9,000 [S1]. Takes 7 days [S2][S3] or [S4, S5]."), "Fee is Rs 9,000. Takes 7 days or.");
   });
 });

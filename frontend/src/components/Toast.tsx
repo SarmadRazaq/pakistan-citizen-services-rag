@@ -23,10 +23,10 @@ export function useToast() {
 }
 
 const TONE = {
-  info: "border-info/50",
-  ok: "border-ok/50",
-  warn: "border-warn/50",
-  bad: "border-bad/50",
+  info: "border-s-info",
+  ok: "border-s-ok",
+  warn: "border-s-warn",
+  bad: "border-s-bad",
 };
 const TITLE_TONE = { info: "text-info", ok: "text-ok", warn: "text-warn", bad: "text-bad" };
 
@@ -64,13 +64,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               key={t.id}
               role={tone === "bad" ? "alert" : "status"}
               className={cx(
-                "pointer-events-auto w-full max-w-sm rounded-lg border-s-4 border bg-surface p-3 text-sm shadow-lg",
+                "pointer-events-auto w-full max-w-sm rounded-md border border-control border-s-[4px] bg-surface p-3",
                 TONE[tone],
               )}
             >
               <div className="flex items-start gap-3">
                 <div className="min-w-0 flex-1">
-                  <p className={cx("font-semibold", TITLE_TONE[tone])}>{t.title}</p>
+                  <p className={cx("font-bold", TITLE_TONE[tone])}>{t.title}</p>
                   {t.detail && (
                     <p dir="auto" className="mt-0.5 break-words text-fg">
                       {t.detail}
@@ -80,7 +80,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                     <Link
                       href={t.link.href}
                       onClick={() => dismiss(t.id)}
-                      className="mt-1 inline-block font-medium text-accent underline underline-offset-2"
+                      className="mt-1 inline-block text-accent underline underline-offset-4"
                     >
                       {t.link.label}
                     </Link>
@@ -89,10 +89,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 <button
                   type="button"
                   onClick={() => dismiss(t.id)}
-                  className="rounded px-1 text-muted hover:text-fg"
+                  className="min-h-9 px-1 text-muted underline underline-offset-4 hover:text-fg"
                   aria-label="Dismiss notification"
                 >
-                  ✕
+                  Close
                 </button>
               </div>
             </div>

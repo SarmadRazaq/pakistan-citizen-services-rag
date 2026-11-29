@@ -3,7 +3,7 @@ import { Suspense } from "react";
 
 import { DocumentsView } from "@/components/documents/DocumentsView";
 
-export const metadata: Metadata = { title: "Documents · Citizen Services Helpdesk" };
+export const metadata: Metadata = { title: "Documents - Citizen Services Helpdesk" };
 
 export default function DocumentsPage() {
   return (
